@@ -12,6 +12,12 @@ Technical debt (a change that keeps what you see and do) merges without a
 version of its own, listed under `## [Unreleased]`, and goes out with the next
 release.
 
+## [3.31.0] - 2026-11-23
+
+### Added
+
+- Cmd-clicking (Ctrl-click on Windows and Linux) a code or text file path in a terminal opens Open with for that file, and the editor you pick opens it at the line the path names. This works for a terminal on another computer too.
+
 ## [3.30.0] - 2026-11-11
 
 ### Added

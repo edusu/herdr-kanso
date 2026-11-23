@@ -5,7 +5,9 @@ focused pane's folder in a code editor installed on this computer. It finds
 your editors by itself (Cursor, VS Code, Zed, Windsurf, Antigravity, Kiro,
 Sublime Text, the JetBrains IDEs, Xcode and more), puts the last one you used
 first, and opens Neovim, Helix or Vim in a split beside the pane. A folder on
-another machine opens over SSH in the VS Code family and Zed. This is a piece
+another machine opens over SSH in the VS Code family and Zed. Cmd-clicking
+(Ctrl-click on Linux and Windows) a code or text file path in a terminal opens
+the same picker for that file, at the line the path names. This is a piece
 you add to your own layout, not a whole window. It comes from the
 [Kanso](https://github.com/jlopezlira/herdr-kanso) layout, which also opens it
 from the pane header, the right-click menu and its Files panel.
@@ -50,6 +52,13 @@ files next to it are one build of it.
 
 - Cmd+Shift+O (`mod.open:open-with`) opens it; pressing it again closes it.
   It takes the keyboard at once.
+- A Cmd-click (Ctrl-click) on a file path in a terminal opens it at the
+  pointer for that file when its extension is one the text preview reads
+  (`.md`, `.json`, `.ts`, `.rs`, `.py` and the rest of `kinds.js`). A
+  `:line` or `:line:col` after the path is kept. On another machine the path
+  is the clicked text, against the terminal's folder there; a path starting
+  with `~` is left alone. A click it can't place, and every other link, goes
+  to Herdr's own opener.
 - The folder is the focused pane's current folder, else the pane's, else the
   space's folder, else your home. The machine is the space's machine.
 - Up and Down move the selection (wrapping, skipping rows that can't open);
@@ -61,7 +70,11 @@ files next to it are one build of it.
     or `nohup ... &`). A Flatpak-only editor: `flatpak run <id> <folder>`.
   - Windows: `Start-Process` through PowerShell, every path quoted.
   - Terminal editor: a new terminal to the right of the pane, in that
-    folder, running `<editor> .`.
+    folder, running `<editor> .` (`<editor> <file>` for a file; Neovim and
+    Vim get `+<line>` first when a link named a line).
+  - A link that named a line: the VS Code family with `--goto
+    <file>:<line>:<col>` (over SSH too), Zed here with `<file>:<line>:<col>`,
+    both through the editor's own command line instead of `open -a`.
   - Another machine: VS Code family with `--remote ssh-remote+<machine>
     <folder>`, Zed with `ssh://<machine>/<folder>`; a terminal editor runs by
     name on that machine. The rest show "local only".
@@ -72,14 +85,29 @@ files next to it are one build of it.
 
 ## Built from
 
-- **One mod**, `mods/open-with/`: `main.js`, `layout.js` (how the preview
-  panel is mounted, the same file Kanso's layout writers share) and `mod.json`
-  (`{ "place": "none", "title": "Open with", "overlay": { "kind": "popup",
-  "at": "top", "offset": 40, "width": 380 } }`).
+- **One mod**, `mods/open-with/`: `main.js`, `link.js` (the terminal link
+  handler), `layout.js` (how the preview panel is mounted, the same file
+  Kanso's layout writers share) and `mod.json` (`{ "place": "none", "title":
+  "Open with", "overlay": { "kind": "popup", "at": "top", "offset": 40,
+  "width": 380 }, "link_handlers": [{ "kind": "file", "pattern": ... }] }`).
+  The pattern is `(?i)\.(?:md|markdown|...|svg)(?::\d+){0,2}$`: the
+  extensions `isText` in `kinds.js` takes, and a test keeps the two the same.
+- **Link rules**: the mod has them, so the layout root's `"link_handlers"`
+  must include `"open-with"`. Herdr adds it to a personal layout the first
+  time it sees the rules; a layout that already lists other handlers, or one
+  it was removed from, needs it added by hand. A shipped layout is cloned
+  first.
+- **`link.js`** exports `handleLink({link, source})`: a file link becomes
+  `openOverlay({ mod: "open-with", kind: "popup", width: 380, props: { file,
+  machine, line, col } })` and `"handled"`; anything else is `"pass"`.
+  `link.path` when Herdr resolved one; for a remote terminal `link.raw`
+  (without its `:line:col`, a `file://host/` taken off) against
+  `source.cwd`.
 - **One key**, in `keys.json`: `"global": { "cmd-shift-o":
   "mod.open:open-with" }`.
 - **Props** (all optional): `{ folder, machine }` to open a given folder, or
-  `{ file }` (a full path) to open that file instead. Other mods open it with
+  `{ file }` (a full path) to open that file instead, with `line` and `col`
+  to open it there. Other mods open it with
   `openOverlay({ mod: "open-with", kind: "popup", at: "top", width: 380,
   props: { folder, machine } })`.
 - **The catalog**: one entry per editor with its macOS bundle names, its
@@ -96,7 +124,7 @@ files next to it are one build of it.
 - `herdr` functions: `exec`, `run("terminal.open", {argv, folder, place:
   "right"})`, `notify`, `theme`, `props`, `closeOverlay`, `focused`,
   `panes`, `spaces`, `home`, `appHome`, `shared`, `setShared`, `window`
-  (for the platform).
+  (for the platform), and `openOverlay` in `link.js`.
 
 ## Watch out
 
@@ -108,7 +136,7 @@ files next to it are one build of it.
   doubled.
 - Inside Kanso, a text file passed as `{ file }` gets one more row first,
   "Preview in the panel", which needs Kanso's `kanso-panel` and `panel-body`
-  node. On its own the mod never receives a file from Cmd+Shift+O, so that
+  node. Without that node (the mod on its own, even for a clicked file) the
   row doesn't show.
 - `icons/<id>.svg` are Herdr's shipped icons; a fresh build should not copy
   them into the mod.
@@ -126,3 +154,6 @@ files next to it are one build of it.
 - On a space on another machine, VS Code or Zed opens the folder over SSH and
   the other GUI editors are dimmed with "local only".
 - Esc closes it without opening anything.
+- Cmd-clicking `src/main.rs:42` in a terminal opens the popup for that file;
+  VS Code or Cursor opens it at line 42. Cmd-clicking a `.png` opens it as
+  Herdr always did.

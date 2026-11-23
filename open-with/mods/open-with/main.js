@@ -1,7 +1,8 @@
 import { paths } from "./platform-paths.js";
 import { openApi } from "./platform-open.js";
 // Open with: opens the focused pane's folder in a code editor installed on this computer.
-// Other mods open it with openOverlay({ mod: "open-with", kind: "popup", props: { folder, machine } }), or props.file (full path) for one file; a text file is also offered to kanso-panel's preview.
+// Other mods open it with openOverlay({ mod: "open-with", kind: "popup", props: { folder, machine } }), or props.file (full path) for one file, with props.line and props.col to open it there; a text file is also offered to kanso-panel's preview.
+// link.js opens it the same way for a text file Ctrl/Cmd-clicked in a terminal.
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -89,7 +90,7 @@ export default class OpenWith extends View {
 
   resolveTarget() {
     const p = props() ?? {};
-    if (p.file) return { folder: p.folder ?? paths.dirname(p.file), machine: p.machine ?? null, file: p.file };
+    if (p.file) return { folder: p.folder ?? paths.dirname(p.file), machine: p.machine ?? null, file: p.file, line: p.line ?? null, col: p.col ?? null };
     if (p.folder) return { folder: p.folder, machine: p.machine ?? null };
     const f = focused();
     const space = spaces().find((s) => s.id === f?.space) ?? spaces().find((s) => s.active);
@@ -109,7 +110,7 @@ export default class OpenWith extends View {
     const rank = (e) => { const i = recent.indexOf(e.id); return i < 0 ? 1000 + EDITORS.indexOf(e) : i; };
     const gui = have.filter((e) => !e.tui).toSorted((a, b) => rank(a) - rank(b));
     const tui = have.filter((e) => e.tui).toSorted((a, b) => rank(a) - rank(b));
-    const own = this.target.file && isText(this.target.file) ? [PREVIEW] : [];
+    const own = this.target.file && isText(this.target.file) && walkLayout(layout(), "panel-body") ? [PREVIEW] : [];
     return [...own, ...gui, ...tui];
   }
 
@@ -124,31 +125,34 @@ export default class OpenWith extends View {
 
   async open(e) {
     if (!e || !this.canOpen(e)) return;
-    const { folder, machine, file } = this.target;
+    const { folder, machine, file, line, col } = this.target;
     this.close();
     if (e.builtin) { showPreview(file, machine); return; }
     const how = this.found[e.id];
     setShared(RECENT, [e.id, ...(shared(RECENT) ?? []).filter((x) => x !== e.id)].slice(0, 12));
     if (e.tui) {
       // A path found here means nothing on another machine: run it by name there.
-      run("terminal.open", { argv: [machine || !how.cli ? e.cli[0] : how.cli, file ?? "."], folder, place: "right" });
+      const at = file && line && (e.id === "nvim" || e.id === "vim") ? [`+${line}`] : [];
+      run("terminal.open", { argv: [machine || !how.cli ? e.cli[0] : how.cli, ...at, file ?? "."], folder, place: "right" });
       return;
     }
     try {
-      const r = await this.launch(e, how, file ?? folder, machine);
+      const r = await this.launch(e, how, file ?? folder, machine, file && line ? `${file}:${line}${col ? `:${col}` : ""}` : null);
       if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `exit ${r.code}`);
     } catch (err) {
       notify({ title: `Could not open ${e.name}`, body: String(err?.message ?? err).slice(0, 300), level: "error" });
     }
   }
 
-  launch(e, how, folder, machine) {
+  launch(e, how, folder, machine, spot) {
     const cli = how.cli ?? (how.app && e.bin ? paths.join(how.app, e.bin) : null);
     if (machine) {
       if (!cli) throw new Error(`${e.name} has no command line to open a folder on ${machine}`);
-      const args = e.family === "zed" ? [`ssh://${machine}${folder.startsWith("/") ? "" : "/"}${folder}`] : ["--remote", `ssh-remote+${machine}`, folder];
+      const args = e.family === "zed" ? [`ssh://${machine}${folder.startsWith("/") ? "" : "/"}${folder}`] : ["--remote", `ssh-remote+${machine}`, ...(spot ? ["--goto", spot] : [folder])];
       return this.spawn(cli, args);
     }
+    // open -a takes no line: the editor's own command line does.
+    if (spot && cli && e.family) return this.spawn(cli, e.family === "zed" ? [spot] : ["--goto", spot]);
     if (how.app) return openApi(this.platform, exec).open(folder, { application: how.app });
     if (how.flatpak && !how.cli) return this.spawn("flatpak", ["run", how.flatpak, folder]);
     return this.spawn(cli, [folder]);
