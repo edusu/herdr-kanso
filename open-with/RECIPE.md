@@ -55,7 +55,8 @@ files next to it are one build of it.
 - A Cmd-click (Ctrl-click) on a file path in a terminal opens it at the
   pointer for that file when its extension is one the text preview reads
   (`.md`, `.json`, `.ts`, `.rs`, `.py` and the rest of `kinds.js`). A
-  `:line` or `:line:col` after the path is kept. On another machine the path
+  `:line` or `:line:col` after the path is kept, and a range (`:5-12`) or
+  anchor (`#L5`) opens at its first line. On another machine the path
   is the clicked text, against the terminal's folder there; a path starting
   with `~` is left alone. A click it can't place, and every other link, goes
   to Herdr's own opener.
@@ -100,7 +101,8 @@ files next to it are one build of it.
 - **`link.js`** exports `handleLink({link, source})`: a file link becomes
   `openOverlay({ mod: "open-with", kind: "popup", width: 380, props: { file,
   machine, line, col } })` and `"handled"`; anything else is `"pass"`.
-  `link.path` when Herdr resolved one; for a remote terminal `link.raw`
+  `line` and `col` are Herdr's `link.line` and `link.column`, else read
+  from a `:line:col` in `link.raw`. `link.path` when Herdr resolved one; for a remote terminal `link.raw`
   (without its `:line:col`, a `file://host/` taken off) against
   `source.cwd`.
 - **One key**, in `keys.json`: `"global": { "cmd-shift-o":

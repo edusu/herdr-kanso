@@ -21,7 +21,9 @@ function remotePath(text, cwd) {
 
 export function linkTarget({ link, source }) {
   if (link.kind !== "file") return null;
-  const { text, line, col } = splitLine(link.raw);
+  const { text, ...suffix } = splitLine(link.raw);
+  // Herdr also reads ranges and #L anchors; its column only comes with its line.
+  const [line, col] = link.line != null ? [link.line, link.column ?? null] : [suffix.line, suffix.col];
   const machine = source.machine ?? null;
   const file = link.path ?? (machine ? remotePath(text, source.cwd) : null);
   return file ? { file, machine, line, col } : null;

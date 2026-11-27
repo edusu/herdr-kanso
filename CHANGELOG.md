@@ -16,7 +16,7 @@ release.
 
 ### Added
 
-- Cmd-clicking (Ctrl-click on Windows and Linux) a code or text file path in a terminal opens Open with for that file, and the editor you pick opens it at the line the path names. This works for a terminal on another computer too.
+- Cmd-clicking (Ctrl-click on Windows and Linux) a code or text file path in a terminal opens Open with for that file, and the editor you pick opens it at the line the path names (the first line of a range such as `:5-12` or `#L5-L12`). This works for a terminal on another computer too.
 
 ## [3.30.0] - 2026-11-11
 

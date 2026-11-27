@@ -69,10 +69,14 @@ test("A clicked file opens Open with at its line, here or on another machine", a
   assert.equal(handleLink({ link: { kind: "file", raw: "src/a.rs:42:5", path: "/r/src/a.rs" }, source: here }), "handled");
   assert.equal(handleLink({ link: { kind: "file", raw: "./src/b.py:7", path: null }, source: there }), "handled");
   assert.equal(handleLink({ link: { kind: "file", raw: "file://box/srv/a%20b.md", path: null }, source: there }), "handled");
+  assert.equal(handleLink({ link: { kind: "file", raw: "src/a.rs:5-12", path: "/r/src/a.rs", line: 5 }, source: here }), "handled");
+  assert.equal(handleLink({ link: { kind: "file", raw: "src/a.rs#L9", path: "/r/src/a.rs", line: 9 }, source: here }), "handled");
   assert.deepEqual(clone(opened), [
     { file: "/r/src/a.rs", machine: null, line: 42, col: 5 },
     { file: "/srv/app/src/b.py", machine: "box", line: 7, col: null },
     { file: "/srv/a b.md", machine: "box", line: null, col: null },
+    { file: "/r/src/a.rs", machine: null, line: 5, col: null },
+    { file: "/r/src/a.rs", machine: null, line: 9, col: null },
   ]);
   for (const click of [
     { link: { kind: "url", raw: "https://x.dev", url: "https://x.dev" }, source: here },
