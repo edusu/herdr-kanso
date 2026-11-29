@@ -27,7 +27,7 @@ the branch's rules.
 
 ### Added
 
-- Cmd-clicking (Ctrl-click on Windows and Linux) a code or text file path in a terminal opens Open with for that file, and the editor you pick opens it at the line the path names (the first line of a range such as `:5-12` or `#L5-L12`). This works for a terminal on another computer too.
+- Cmd-clicking (Ctrl-click on Windows and Linux) a code or text file path in a terminal opens Open with for that file, and the editor you pick opens it at the line the path names (the first line of a range such as `:5-12` or `#L5-L12`). Punctuation right after the path, like the comma in `see crates/a/PORTING.md,`, is left out. This works for a terminal on another computer too.
 
 ## [4.2.0] - 2026-11-26
 

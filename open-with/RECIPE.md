@@ -56,7 +56,8 @@ files next to it are one build of it.
   pointer for that file when its extension is one the text preview reads
   (`.md`, `.json`, `.ts`, `.rs`, `.py` and the rest of `kinds.js`). A
   `:line` or `:line:col` after the path is kept, and a range (`:5-12`) or
-  anchor (`#L5`) opens at its first line. On another machine the path
+  anchor (`#L5`) opens at its first line. Punctuation after the path
+  (`PORTING.md,`) is left out; such a path opens only if the file is there. On another machine the path
   is the clicked text, against the terminal's folder there; a path starting
   with `~` is left alone. A click it can't place, and every other link, goes
   to Herdr's own opener.
