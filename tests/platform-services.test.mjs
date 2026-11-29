@@ -10,14 +10,14 @@ import { petApi } from "../kanso/mods/kanso-panel/platform-pets.js";
 import { clipboardApi } from "../kanso/mods/kanso-panel/platform-clipboard.js";
 import { fileApi } from "../kanso/mods/kanso-panel/platform-files.js";
 import { openApi } from "../kanso/mods/kanso-panel/platform-open.js";
-import { load, clone } from "./helpers.mjs";
+import { load, clone, success, failure } from "./helpers.mjs";
 
 function stub(answer = () => "") {
   const calls = [];
   const run = async (program, args, options) => {
     calls.push({ program, args, options });
     const value = await answer(program, args, options);
-    return typeof value === "string" ? { code: 0, stdout: value, stderr: "" } : value;
+    return typeof value === "string" ? success(value) : value;
   };
   return { calls, run };
 }
@@ -32,11 +32,11 @@ for (const platform of ["macos", "linux", "windows"]) {
     assert.equal(await api.startTime(42, now), Date.parse(created));
     assert.equal((await api.identity(42, now)).start, Date.parse(created));
     assert.match((await api.memory()).stdout, /42 123 claude/);
-    const empty = processApi(platform, stub(() => windows ? "[]" : { code: 1, stdout: "", stderr: "no such process" }).run);
+    const empty = processApi(platform, stub(() => windows ? "[]" : failure("no such process")).run);
     assert.equal(await empty.exists(42), false);
     assert.equal(await empty.identity(42), null);
     assert.ok(Number.isNaN(await empty.startTime(42)));
-    const denied = processApi(platform, stub(() => ({ code: 1, stdout: "", stderr: "Permission denied" })).run);
+    const denied = processApi(platform, stub(() => (failure("Permission denied"))).run);
     if (windows) await assert.rejects(denied.exists(42), /Permission denied/);
     else assert.equal(await denied.exists(42), null);
   });
@@ -69,9 +69,16 @@ for (const platform of ["macos", "linux", "windows"]) {
       assert.match(r.calls.at(-1).args.at(-1), /'WEBP'/);
       assert.ok(!r.calls.at(-1).args.at(-1).includes("System.Drawing"));
     }
-    const failed = imageApi(platform, stub(() => ({ code: 1, stdout: "", stderr: "missing renderer" })).run);
+    const failed = imageApi(platform, stub(() => (failure("missing renderer"))).run);
     assert.equal(await failed.toPng("image.heic", "out.png"), false);
     assert.equal(await failed.firstPage("file.pdf", 800, "out.png"), false);
+  });
+
+  test(`${platform} picture size reads the first frame of an animated picture`, async () => {
+    const frame = { width: 800, height: 600 };
+    const r = stub((program, args) => program === "sips" ? `pixelWidth: ${frame.width}\npixelHeight: ${frame.height}\n`
+      : program === "magick" ? args[2].replace("%w", frame.width).replace("%h", frame.height).repeat(2) : `${frame.width} ${frame.height}`);
+    assert.deepEqual(await imageApi(platform, r.run).pixels("loop.gif"), frame);
   });
 
   test(`${platform} system operations resolve host directories and container shells`, async () => {
@@ -83,16 +90,13 @@ for (const platform of ["macos", "linux", "windows"]) {
     await api.startDocker(); await api.stopDocker();
     assert.deepEqual(api.containerShell("container", "windows"), ["docker", "exec", "-it", "container", "cmd.exe"]);
     assert.equal(api.containerShell("container", "linux").at(-2), "-c");
-    assert.equal(api.memoryGuardAvailable, platform !== "linux");
+    assert.equal(api.memoryGuardAvailable, true);
     if (windows) {
       await api.guardRun("node", "guard.mjs", ["install"], "C:\\App");
       assert.match(r.calls.at(-1).args.at(-1), /Start-Process.*Hidden.*installerPid/s);
       await api.guardStop("node", "guard.mjs", ["123", "456:force"]);
       assert.match(r.calls.at(-1).args.at(-1), /stop-server.*123.*456.*force/s);
     }
-    const battery = (text) => systemApi(platform, stub(() => text).run).battery();
-    assert.equal(await battery(windows ? "Offline" : platform === "macos" ? "Battery Power" : "0\n"), true);
-    assert.equal(await battery(windows ? "Online" : platform === "macos" ? "AC Power" : "1\n"), false);
   });
 
   test(`${platform} file walkers and migration keep names literal`, async () => {
@@ -109,8 +113,8 @@ for (const platform of ["macos", "linux", "windows"]) {
   test(`${platform} clipboard paste validates the destination and reports failure`, async () => {
     const r = stub(() => windows ? "42" : "com.example.browser"), api = clipboardApi(platform, r.run);
     assert.equal(await api.frontApp(), platform === "linux" ? null : windows ? "42" : "com.example.browser");
-    assert.equal((await api.paste(windows ? "42" : "com.example.browser")).state, "ok");
-    const failed = clipboardApi(platform, stub(() => ({ code: 1, stdout: "", stderr: "blocked" })).run);
+    assert.equal((await api.paste(windows ? "42" : "com.example.browser")).state, platform === "linux" ? "error" : "ok");
+    const failed = clipboardApi(platform, stub(() => (failure("blocked"))).run);
     assert.equal((await failed.paste("42")).state, "error");
     if (windows) {
       assert.equal((await api.paste("42; injected")).state, "error");
@@ -121,10 +125,11 @@ for (const platform of ["macos", "linux", "windows"]) {
   test(`${platform} pet lists and imports use one platform service`, async () => {
     const r = stub(), api = petApi(platform, r.run);
     await api.list("cache", ["source", "brought"]);
-    await api.bring("brought", [{ id: "cat", name: "O'Brien", url: "file:///cat.zip", zip: true }]);
+    const pet = { id: "cat", name: "O'Brien", url: "file:///cat.zip", zip: true, sheet: "a".repeat(64), json: "b".repeat(64) };
+    await api.bring("brought", [pet]);
     assert.equal(r.calls[0].program, windows ? "pwsh" : "sh");
     if (windows) assert.match(r.calls[1].args.at(-1), /Expand-Archive -LiteralPath/);
-    else assert.deepEqual(r.calls[1].args.slice(-4), ["cat", "O'Brien", "file:///cat.zip", "zip"]);
+    else assert.deepEqual(r.calls[1].args.slice(-6), [pet.id, pet.name, pet.url, "zip", pet.sheet, pet.json]);
   });
 
   test(`${platform} repository services dispatch through the injected runner`, async () => {
@@ -139,9 +144,11 @@ for (const platform of ["macos", "linux", "windows"]) {
   });
 }
 
+// A runner that answers by the PowerShell script it is given.
+const scriptStub = (answer) => stub((_program, args) => answer(args.at(-1)));
+
 test("Windows session recovery verifies process identity before claiming an existing conversation", async () => {
-  const r = stub((_program, args) => {
-    const script = args.at(-1);
+  const r = scriptStub((script) => {
     if (script.includes("Get-CimInstance")) return JSON.stringify([{ pid: 42, name: "claude.exe", created: "2026-11-10T00:00:00Z" }]);
     if (script.includes("Get-ChildItem")) return '[{"name":"42.json","dir":false}]';
     if (script.includes("UTF8.GetString")) return '{"sessionId":"session","procStart":"2026-11-10T00:00:00Z"}';
@@ -153,10 +160,10 @@ test("Windows session recovery verifies process identity before claiming an exis
 
 test("Windows session lookup keeps directory access failures distinct from an absent session", async () => {
   for (const phase of ["lookup", "read"]) {
-    const r = stub((_program, args) => phase === "lookup" || args.at(-1).includes("Get-ChildItem") ? { code: 1, stdout: "", stderr: "Access denied" } : "");
+    const r = stub((_program, args) => phase === "lookup" || args.at(-1).includes("Get-ChildItem") ? failure("Access denied") : "");
     await assert.rejects(processApi("windows", r.run).runningSession("session", "C:\\Users\\me"), /Access denied/);
   }
-  const missing = stub(() => ({ code: 1, stdout: "", stderr: "" }));
+  const missing = stub(() => (failure("")));
   assert.equal(await processApi("windows", missing.run).runningSession("session", "C:\\Users\\me"), null);
 });
 
@@ -184,8 +191,7 @@ test("one look reads home, liveness and the session, and Windows does not use sh
 });
 
 test("Windows Markdown waiting records survive inspection errors and remove only departed owners", async () => {
-  const r = stub((_program, args) => {
-    const script = args.at(-1);
+  const r = scriptStub((script) => {
     if (script.includes("Get-ChildItem")) return '[{"name":"42.path","dir":false},{"name":"43.path","dir":false}]';
     if (script.includes("Get-CimInstance")) return '[{"pid":42}]';
     if (script.includes("UTF8.GetString")) return "C:\\Users\\me\\note.md";
@@ -199,7 +205,7 @@ test("Windows Markdown waiting records survive inspection errors and remove only
 for (const platform of ["macos", "linux", "windows"]) {
   test(`${platform} host selection scopes remote runners and caches platform detection`, async () => {
     const r = stub((program, args) => args.at(-1).includes("OSVersion")
-      ? platform === "windows" ? "Win32NT\n" : { code: 127, stdout: "", stderr: "command not found" }
+      ? platform === "windows" ? "Win32NT\n" : failure("command not found", 127)
       : program === "uname" ? platform === "macos" ? "Darwin\n" : "Linux\n" : platform === "windows" ? "[]" : "42 1 01:00 node");
     const { serviceOn, localName, localService } = await load("kanso-panel/platform-host.js", ["serviceOn", "localName", "localService"], { exec: r.run, window: () => ({ platform: "macos" }) });
     const remote = await serviceOn(processApi, "remote");
@@ -223,27 +229,30 @@ for (const platform of ["macos", "linux", "windows"]) {
   });
 }
 
+test("a local exec receives the timeout, and a remote one does too", async () => {
+  const r = stub();
+  const { serviceFor } = await load("kanso-panel/platform-host.js", ["serviceFor"], { exec: r.run, window: () => ({ platform: "macos" }) });
+  const local = await serviceFor((_platform, run) => ({ run }), null, 15000);
+  await local.run("sqlite3", ["-version"]);
+  assert.equal(r.calls.at(-1).options.timeout, 15000);
+  await local.run("sqlite3", ["-version"], { timeout: 4000 });
+  assert.equal(r.calls.at(-1).options.timeout, 4000);
+  const seen = [];
+  const remote = await serviceFor((_platform, run) => ({ run }), "other", 15000, async (factory) => factory("linux", (cmd, args, options) => {
+    seen.push({ cmd, args, options });
+    return success("");
+  }));
+  await remote.run("sqlite3", ["-version"]);
+  assert.equal(seen.at(-1).options.timeout, 15000);
+  const plain = await serviceFor((_platform, run) => ({ run }), null);
+  await plain.run("sqlite3", ["-version"]);
+  assert.equal(r.calls.at(-1).options, undefined);
+});
+
 test("Windows paths printed by agents retain their drive, separators and spaces", async () => {
   const { mentions, resolvePath } = await load("kanso-panel/look-model.js", ["mentions", "resolvePath"]);
   assert.deepEqual(clone(mentions('Saved "C:\\My Project\\a b.png" then C:\\repo\\out.png')), ["C:\\repo\\out.png", "C:\\My Project\\a b.png"]);
   assert.equal(resolvePath("out/shot.png", "C:\\My Project", "C:\\Users\\me"), "C:\\My Project\\out\\shot.png");
-});
-
-test("Windows stopping waits the existing three seconds before forcing the same foreground process", async () => {
-  let foreground = 42, elapsed = 0;
-  const stops = [];
-  const { stopIn } = await load("kanso-sleep/sleepwork.js", ["stopIn"], {
-    window: () => ({ platform: "windows" }),
-    hc: async () => ({ code: 0, stdout: JSON.stringify({ pid: 1, foreground: { pid: foreground, argv: foreground ? ["claude.exe"] : ["pwsh.exe"] } }) }),
-    exec: async (program, args) => {
-      assert.equal(program, "taskkill");
-      stops.push({ args: clone(args), elapsed });
-      if (args.includes("/F")) foreground = 0;
-      return { code: 0, stdout: "" };
-    },
-  });
-  assert.equal(await stopIn("terminal", { sleep: async (ms) => { elapsed += ms; } }, 42), true);
-  assert.deepEqual(stops, [{ args: ["/PID", "42"], elapsed: 0 }, { args: ["/PID", "42", "/F"], elapsed: 3000 }]);
 });
 
 test("Windows repository operations cover discovery, safety probes and metadata removal with injected commands", async () => {
@@ -253,8 +262,8 @@ test("Windows repository operations cover discovery, safety probes and metadata 
       if (args.includes("--show-toplevel")) return "C:/repo\n";
       if (args.includes("--porcelain")) return "";
       if (args.includes("--absolute-git-dir")) return "C:/repo/.git/worktrees/feature\n";
-      if (args.includes("symbolic-ref")) return { code: 1, stdout: "", stderr: "" };
-      if (args.includes("--verify") && args.includes("--quiet")) return { code: 1, stdout: "", stderr: "" };
+      if (args.includes("symbolic-ref")) return failure("");
+      if (args.includes("--verify") && args.includes("--quiet")) return failure("");
       if (args.includes("rev-list")) return "0\n";
       if (args.includes("log")) return "1700000000\n";
       return "";
@@ -278,6 +287,7 @@ test("Windows repository operations cover discovery, safety probes and metadata 
   assert.match((await api.bases("C:\\repo")).stdout, /^main$/m);
   assert.equal((await api.probe("C:\\missing", 0, ["main"])).stdout, "gone");
   assert.match((await api.probe("C:\\worktree", 60, ["main"])).stdout, /^merged$/m);
+  assert.ok(!r.calls.some(({ args }) => args.includes("merge-base") || args.includes("merge-tree")));
   assert.equal((await api.forget("C:\\repo", "C:\\tree")).stdout, "forgot");
   await assert.rejects(api.removeOrphan("C:\\absent"), /marker is no longer a file/);
   assert.ok(r.calls.every(({ program }) => program === "git" || program === "pwsh"));
@@ -291,7 +301,7 @@ test("Windows recent Markdown uses clipboard paths without requiring a POSIX she
 });
 
 test("Windows editor discovery keeps executable paths returned by where", async () => {
-  const r = stub((_program, args) => args[0] === "code" ? "C:\\Program Files\\Editor\\code.cmd\r\nC:\\other\\code.cmd\r\n" : { code: 1, stdout: "", stderr: "missing" });
+  const r = stub((_program, args) => args[0] === "code" ? "C:\\Program Files\\Editor\\code.cmd\r\nC:\\other\\code.cmd\r\n" : failure("missing"));
   const found = await openApi("windows", r.run).detectEditors([{ id: "code", cli: ["code", "code-insiders"] }, { id: "missing", cli: ["absent"] }]);
   assert.deepEqual(found, { code: { cli: "C:\\Program Files\\Editor\\code.cmd" } });
   assert.ok(r.calls.every(({ program }) => program === "where"));

@@ -8,12 +8,7 @@ import * as zlib from "node:zlib";
 import { mapSeries, parseOr, reduceSeries, tryOr } from "../pure.js";
 import { closeParserState, openParserState, parseAdapterRecord } from "./adapters.mjs";
 import { PMap } from "./pmap.mjs";
-import {
-  MAX_LINE_BYTES,
-  expandHome,
-  isPlainObject,
-  localDay,
-} from "./util.mjs";
+import { MAX_LINE_BYTES, expandHome, isPlainObject, localDay } from "./util.mjs";
 import {
   addTask,
   addUsage,
@@ -42,6 +37,7 @@ function newTally(sources) {
       bytesRead: 0,
       unchangedFiles: 0,
       errors: 0,
+      retry: 0,
     },
     sources: Object.fromEntries(sources.map((source) => [source.id, {
       enabled: source.enabled,
@@ -104,6 +100,15 @@ function sourceWarn(tally, source, message) {
   return tallyWarn(tally, `[${source.id}] ${message}`, source.id);
 }
 
+function tallyRetry(tally, message, sourceId) {
+  const warned = tallyWarn(tally, message, sourceId);
+  return { ...warned, stats: { ...warned.stats, retry: warned.stats.retry + 1 } };
+}
+
+function sourceRetry(tally, source, message) {
+  return tallyRetry(tally, `[${source.id}] ${message}`, source.id);
+}
+
 function isEligible(adapter, filePath) {
   if (adapter === "opencode") return path.basename(filePath) === "opencode.db";
   if (adapter === "codex") {
@@ -126,7 +131,7 @@ async function walkRoot(root, adapter) {
     return { files: isEligible(adapter, canonical) ? [canonical] : [], sortBase: root };
   }
   const walked = await walkDir(canonical, root, adapter, { traversed: 0, fatal: null, stopped: false });
-  return { files: walked.files.flat(Infinity), sortBase: canonical, unavailable: false, fatal: walked.fatal };
+  return { files: walked.files.flat(Infinity), sortBase: canonical, unavailable: false, fatal: walked.fatal, capped: walked.stopped };
 }
 
 async function walkDir(dir, root, adapter, seen) {
@@ -173,7 +178,7 @@ export async function discoverFiles(config, home, tally) {
       return tallyNote(current, `[${source.id}] source ${source.id}: root ${rootText} is not available.`);
     }
     if (result.fatal) {
-      return tallyWarn(
+      return (result.capped ? tallyWarn : tallyRetry)(
         current,
         `[${source.id}] source ${source.id}: cannot read root ${rootText}: ${result.fatal.message}`,
         source.id,
@@ -251,7 +256,7 @@ function lineAt(run, onLine, buffer, start, newline, chunkStart) {
   const piece = buffer.subarray(start, newline);
   if (run.lines.pendingLength > 0) {
     const whole = Buffer.concat([...run.lines.pending, piece], run.lines.pendingLength + piece.length);
-    const emptied = { ...run, lines: { ...run.lines, pending: [], pendingLength: 0 } };
+    const emptied = clearPending(run);
     return whole.length > MAX_LINE_BYTES ? skipLine(emptied, absoluteEnd) : processLine(emptied, onLine, whole, absoluteEnd, true);
   }
   return piece.length > MAX_LINE_BYTES ? skipLine(run, absoluteEnd) : processLine(run, onLine, piece, absoluteEnd, true);
@@ -280,7 +285,7 @@ function feedAt(run, onLine, buffer, chunkStart) {
 }
 
 function finishLines(run, onLine, fileSize) {
-  const emptied = { ...run, lines: { ...run.lines, pending: [], pendingLength: 0 } };
+  const emptied = clearPending(run);
   if (run.lines.discarding) return emptied;
   if (run.lines.pendingLength === 0) return run;
   const whole = Buffer.concat(run.lines.pending, run.lines.pendingLength);
@@ -406,7 +411,7 @@ async function scanPlainFile(work, tally, key, entry, source, filePath, fileStat
   const parsed = closeParserState(run.acc.state);
   const read = streamed.error ? { ...parsed, readFailed: true } : withoutKey(parsed, "readFailed");
   const failedRead = streamed.error
-    ? sourceWarn(run.acc.tally, source, `${adapter} ${entry.path}: read failed; accepted prefix retained: ${streamed.error.message}`)
+    ? sourceRetry(run.acc.tally, source, `${adapter} ${entry.path}: read failed; accepted prefix retained: ${streamed.error.message}`)
     : run.acc.tally;
   const counted = run.lines.fed > 0
     ? count(count(failedRead, "bytesRead", run.lines.fed), "filesRead")
@@ -483,7 +488,7 @@ async function scanCompressedFile(work, tally, key, entry, source, filePath, fil
     const next = { ...dropped.entry, state: { ...dropped.entry.state, readFailed: true } };
     return {
       work: putEntry(dropped.work, key, next),
-      tally: sourceWarn(
+      tally: sourceRetry(
         streamed.value.acc.tally,
         source,
         `${source.adapter} ${entry.path}: zstd file could not be decompressed: ${streamed.error.message}`,
@@ -582,33 +587,11 @@ function readOpenCodeMessages(sqlite, filePath, work, key, entry, source) {
 
 // OpenCode messages are immutable once completed, so a full re-read through the max-upsert dedup is exact.
 // The WAL changes on every write while the main database may not, so the fingerprint covers both files.
-async function scanOpenCodeDb(work, tally, source, filePath) {
-  const statted = await stat(filePath).then((found) => ({ found }), (error) => ({ error }));
-  if (statted.error) {
-    const warned = statted.error?.code !== "ENOENT"
-      ? sourceWarn(tally, source, `opencode ${filePath}: cannot stat file: ${statted.error.message}`)
-      : tally;
-    return { work, tally: warned, dirty: false };
-  }
-  const dbStat = statted.found;
-  if (!dbStat.isFile()) return { work, tally, dirty: false };
+async function scanOpenCodeDb(work, tally, source, filePath, dbStat) {
   const walStat = await stat(`${filePath}-wal`).catch(() => null);
   const fingerprint = `${dbStat.mtimeMs}:${dbStat.size}:${walStat?.mtimeMs ?? 0}:${walStat?.size ?? 0}`;
 
-  const key = fileKey(source.id, filePath);
-  const known = work.files.get(key);
-  const isNew = !known;
-  const made = known ? { work, entry: known } : newFileEntry(work, {
-    sourceId: source.id,
-    adapter: source.adapter,
-    path: filePath,
-    dev: String(dbStat.dev),
-    ino: String(dbStat.ino),
-    size: 0,
-    mtimeMs: 0,
-    compressed: false,
-  });
-  const { entry } = made;
+  const { key, isNew, made, entry } = scannedEntry(work, source, filePath, dbStat, false);
   if (entry.state.opencodeParserVersion === 2 && entry.state.opencodeFingerprint === fingerprint) {
     const warned = entry.state.opencodeMalformedRows
       ? sourceWarn(tally, source, `opencode ${filePath}: ${entry.state.opencodeMalformedRows} malformed message rows were skipped.`)
@@ -634,7 +617,7 @@ async function scanOpenCodeDb(work, tally, source, filePath) {
     }
   })();
   if (read.failed) {
-    return { work: made.work, tally: sourceWarn(tally, source, `opencode ${filePath}: scan failed: ${read.error.message}`), dirty: isNew };
+    return { work: made.work, tally: sourceRetry(tally, source, `opencode ${filePath}: scan failed: ${read.error.message}`), dirty: isNew };
   }
   const { malformedRows } = read;
   const next = {
@@ -661,33 +644,13 @@ async function scanOpenCodeDb(work, tally, source, filePath) {
 }
 
 async function scanOneFile(work, tally, source, filePath) {
-  if (source.adapter === "opencode") {
-    return scanOpenCodeDb(work, tally, source, filePath);
-  }
-  const statted = await stat(filePath).then((found) => ({ found }), (error) => ({ error }));
-  if (statted.error) {
-    const warned = statted.error?.code !== "ENOENT"
-      ? sourceWarn(tally, source, `${source.adapter} ${filePath}: cannot stat file: ${statted.error.message}`)
-      : tally;
-    return { work, tally: warned, dirty: false };
-  }
+  const statted = await scanFileStat(tally, source, filePath);
+  if (!statted.found) return { work, tally: statted.tally, dirty: false };
   const fileStat = statted.found;
   if (!fileStat.isFile()) return { work, tally, dirty: false };
+  if (source.adapter === "opencode") return scanOpenCodeDb(work, tally, source, filePath, fileStat);
 
-  const key = fileKey(source.id, filePath);
-  const known = work.files.get(key);
-  const isNew = !known;
-  const made = known ? { work, entry: known } : newFileEntry(work, {
-    sourceId: source.id,
-    adapter: source.adapter,
-    path: filePath,
-    dev: String(fileStat.dev),
-    ino: String(fileStat.ino),
-    size: 0,
-    mtimeMs: 0,
-    compressed: filePath.endsWith(".jsonl.zst"),
-  });
-  const { entry } = made;
+  const { key, isNew, made, entry } = scannedEntry(work, source, filePath, fileStat, filePath.endsWith(".jsonl.zst"));
 
   const dev = String(fileStat.dev);
   const ino = String(fileStat.ino);
@@ -695,9 +658,10 @@ async function scanOneFile(work, tally, source, filePath) {
   const parserKey = `${entry.adapter}ParserVersion`;
   const parserCurrent = (!parserVersion || entry.state[parserKey] === parserVersion)
     && !(entry.state.unsupported === "zstd" && hasZstdSupport());
-  if (parserCurrent && !entry.state.readFailed && entry.dev === dev && entry.ino === ino
+  if (parserCurrent && !entry.state.readFailed && entry.ino === ino
     && entry.size === fileStat.size && entry.mtimeMs === fileStat.mtimeMs) {
-    return { work: made.work, tally: count(tally, "unchangedFiles"), dirty: isNew };
+    const moved = entry.dev !== dev;
+    return { work: moved ? putEntry(made.work, key, { ...entry, dev }) : made.work, tally: count(tally, "unchangedFiles"), dirty: isNew || moved };
   }
   // Verify a changed archive decompresses before any reset, so a bad archive leaves the store as it was.
   if (entry.compressed && hasZstdSupport() && filePath.endsWith(".jsonl.zst")) {
@@ -705,7 +669,7 @@ async function scanOneFile(work, tally, source, filePath) {
     if (failure) {
       return {
         work: made.work,
-        tally: sourceWarn(tally, source, `${source.adapter} ${filePath}: zstd file could not be decompressed: ${failure.message}`),
+        tally: (failure.syscall ? sourceRetry : sourceWarn)(tally, source, `${source.adapter} ${filePath}: zstd file could not be decompressed: ${failure.message}`),
         dirty: isNew,
       };
     }
@@ -776,7 +740,7 @@ export async function scanSources(store, { home, onProgress, deadline } = {}) {
       if (statted.error?.code === "ENOENT") return done;
       return {
         ...done,
-        tally: sourceWarn(done.tally, found.source, `${found.source.adapter} ${found.file}: cannot stat file: ${statted.error.message}`),
+        tally: sourceRetry(done.tally, found.source, `${found.source.adapter} ${found.file}: cannot stat file: ${statted.error.message}`),
       };
     }
     const { fileStat } = statted;
@@ -786,7 +750,7 @@ export async function scanSources(store, { home, onProgress, deadline } = {}) {
     const before = countFor(count(sighted, "files"), found.source.id, "files");
     const scanned = await scanOneFile(done.work, before, found.source, found.file).catch((error) => ({
       work: done.work,
-      tally: sourceWarn(before, found.source, `${found.source.adapter} ${found.file}: scan failed: ${error.message}`),
+      tally: sourceRetry(before, found.source, `${found.source.adapter} ${found.file}: scan failed: ${error.message}`),
       dirty: false,
     }));
     const read = countFor(scanned.tally, found.source.id, "filesRead", scanned.tally.stats.filesRead - before.stats.filesRead);
@@ -833,3 +797,24 @@ export async function rebuildScan(store, { home }) {
 }
 
 export { scanOneFile, walkRoot };
+
+const clearPending = (run) => ({ ...run, lines: { ...run.lines, pending: [], pendingLength: 0 } });
+
+async function scanFileStat(tally, source, filePath) {
+  try {
+    return { found: await stat(filePath) };
+  } catch (error) {
+    return { tally: error?.code === "ENOENT" ? tally
+      : sourceRetry(tally, source, `${source.adapter} ${filePath}: cannot stat file: ${error.message}`) };
+  }
+}
+
+function scannedEntry(work, source, filePath, info, compressed) {
+  const key = fileKey(source.id, filePath);
+  const known = work.files.get(key);
+  const made = known ? { work, entry: known } : newFileEntry(work, {
+    sourceId: source.id, adapter: source.adapter, path: filePath,
+    dev: String(info.dev), ino: String(info.ino), size: 0, mtimeMs: 0, compressed,
+  });
+  return { key, isNew: !known, made, entry: made.entry };
+}

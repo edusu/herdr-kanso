@@ -78,3 +78,24 @@ export function promptEmpty(screen) {
 // Claude Code asks before leaving with work in the background ("Background work is running… 1. Exit and stop
 // tasks"); sleeping an agent is stopping everything of it, so Sleep answers that question itself.
 export const asksToExit = (screen) => /Background work is running|Exit and stop tasks|will stop when you exit/.test(String(screen ?? ""));
+
+// A conversation Sleep ended is a reference on its terminal: the label holds the id, the shell is back at its prompt.
+// Only a real session id is kept or typed: a label can never carry shell text.
+export const RESUME_LABEL = "kanso.resume";
+export const SLEEP_PENDING = "kanso.sleep.pending";
+export const SLEEP_WAKING = "kanso.sleep.waking";
+export const SLEEP_FAILED = "kanso.sleep.failed";
+export const COULD_NOT_SLEEP = "could not sleep";
+export const isSessionId = (id) => /^[0-9a-f-]{36}$/.test(String(id ?? ""));
+export function resumeOf(program, run, { id, file } = {}) {
+  if (program === "claude") return resumeArgv(run, id);
+  if (program === "codex") return isSessionId(id) ? [...run, "resume", id] : null;
+  return program === "pi" && file ? [...run, "--session", file] : null;
+}
+export const resumeLine = (session) => (isSessionId(session) ? `claude --resume ${session}` : null);
+export const asleepTerminal = (k) => isSessionId(k?.labels?.[RESUME_LABEL]) && k.program?.shell === true && (!k.state || k.state === "live");
+export const failedTerminals = (record) => (Array.isArray(record?.terminals) ? record.terminals : []);
+export function withoutTerminals(record, terminals) {
+  const left = failedTerminals(record).filter((id) => !terminals.includes(id));
+  return left.length ? { text: record?.text ?? COULD_NOT_SLEEP, terminals: left } : null;
+}

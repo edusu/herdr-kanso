@@ -1,37 +1,17 @@
-// The collapsed sidebar's rail: one mark per group, its popup, and the drag that folds the sidebar.
+// The collapsed sidebar's rail: one mark per group, its popup, and Hide sidebar.
+import { loadSidebar, mountedState, withParts, recorder, SIDEBAR_THEME } from "./sidebar-fixtures.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clone, load } from "./helpers.mjs";
+import { clone, layoutHost, watchPopups } from "./helpers.mjs";
 
-// Elements that keep the handlers given to them, by the id they were built with.
-function recorder() {
-  const handlers = {};
-  const node = () => {
-    let id = null;
-    const proxy = new Proxy(() => {}, {
-      get(_t, prop) {
-        if (prop === "then") return undefined;
-        if (prop === "id") return (x) => { id = x; return proxy; };
-        if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
-        if (prop.startsWith("on_")) return (...args) => { handlers[`${id}:${prop}`] = args.at(-1); return proxy; };
-        return () => proxy;
-      },
-      apply: () => proxy,
-    });
-    return proxy;
-  };
-  return { node, handlers };
-}
+const laidOut = (state, min, sizes = []) => {
+  let tree = { id: "root", resizable: true, children: [{ id: "sidebar", min }, { id: "strip-map" }] };
+  return layoutHost(state, () => tree, (command, args) => { if (command === "layout.set") tree = clone(args.layout); if (command === "layout.resize") sizes.push(args.px); });
+};
 
 async function spaces(host = {}) {
-  const { node, handlers } = recorder();
-  const { Spaces } = await load("kanso-spaces/main.js", ["Spaces"], {
-    div: node, svg: node, image: node, h_flex: node, v_flex: node, Popover: { new: node }, Scrollbar: { vertical: node },
-    v_virtual_list: (...args) => { host.listed?.(args); return node(); },
-    terminals: () => [], spaces: () => [], panes: () => [], agents: () => [], shared: () => null, setShared: () => {},
-    theme: () => ({ foreground: "#fff", muted: "#888", dim: "#666", accent: "#09f", border: "#333", popover: "#111", selected: "#222", hover: "#222" }),
-    ...host,
-  });
+  const { host: drawn, handlers } = recorder();
+  const { Spaces } = await loadSidebar(drawn, host);
   return { view: new Spaces(), handlers };
 }
 
@@ -50,61 +30,79 @@ test("an unread or woken conversation keeps its call in the collapsed rail: on t
 
 test("the rail's list scrolls to the row the keyboard picks, past the ten that show", async () => {
   const rows = Array.from({ length: 12 }, (_, i) => ({ address: `t${i}`, pane: `p${i}`, name: `Agent ${i}`, status: "idle", hint: null, asleep: null, strong: false, badge: null }));
-  const lists = [];
-  const { view, handlers } = await spaces({ props: () => ({ railMenu: { title: "kanso", rows, space: null }, overlay: 1 }), listed: (args) => lists.push(args) });
+  const { view, handlers } = await spaces({ props: () => ({ railMenu: { title: "kanso", rows, space: null }, overlay: 1 }) });
   const scrolled = [];
   Object.assign(view, { menuAt: -1, handle: {}, convScroll: { scroll_to_item: (i) => scrolled.push(i) } });
-  view.railMenuView({ foreground: "#fff", muted: "#888", dim: "#666", accent: "#09f", border: "#333", popover: "#111", selected: "#222", hover: "#222" });
-  assert.equal(lists[0][1], 12, "every row is in the list, ten drawn at a time");
-  const key = handlers["spaces-menu:on_key_down"];
+  const shown = watchPopups(view);
+  view.railMenuView(SIDEBAR_THEME);
+  assert.deepEqual([shown[0][0].scroll.length, shown[0][0].rows], [12, 10], "every row is in the run, ten shown at a time");
+  const key = handlers["on_key_down:spaces-menu"];
   const cx = { stop_propagation() {}, notify() {} };
   for (let i = 0; i < 12; i += 1) key({ key: "down", modifiers: {} }, cx);
   assert.equal(view.menuAt, 11);
   assert.equal(scrolled.at(-1), 11, "the twelfth row is brought into view");
 });
 
-test("a drag that folds the sidebar remembers the width you had, not an older one", async () => {
-  const state = { "sidebar.collapsed": false, "sidebar.width": 256 };
-  const tree = { id: "root", resizable: true, children: [{ id: "sidebar", min: 120 }, { id: "strip-map" }] };
-  const runs = [];
-  const { view } = await spaces({
-    shared: (k) => clone(state[k] ?? null), setShared: (k, v) => { state[k] = clone(v); },
-    layout: () => clone(tree), window: () => ({ platform: "macos" }), run: (cmd, args) => runs.push([cmd, clone(args)]),
-  });
+test("dragging the sidebar edge changes its width, folds it to the rail past the minimum, and opens the rail dragged wide enough", async () => {
+  const state = { "sidebar.collapsed": false, "sidebar.width": 256 }, sizes = [];
+  const { view } = await spaces(laidOut(state, 76, sizes));
   const cx = { notify() {} };
-  view.sized(256, cx, 0);
-  view.sized(220, cx, 1000); // narrowed to 220 and left there
-  view.foldRail(view.width); // Hide sidebar
-  assert.equal(state["sidebar.width"], 220);
-  view.openRail(); // Show sidebar: it opens at 220
-  view.sized(76, cx, 5000);
-  view.sized(220, cx, 5016);
-  // Later, a drag down past 160.
-  view.sized(200, cx, 9000);
-  view.sized(180, cx, 9016);
-  view.sized(159, cx, 9032);
-  assert.equal(state["sidebar.collapsed"], true, "folded to the rail");
-  assert.equal(state["sidebar.width"], 220, "it opens again at 220, not the 256 it had before");
-  // And a drag from a width held a while remembers that width.
-  view.openRail();
-  view.sized(220, cx, 20000);
-  view.sized(300, cx, 20016); // dragged out to 300 and held
-  view.sized(250, cx, 30000);
-  view.sized(159, cx, 30016);
-  assert.equal(state["sidebar.width"], 300);
+  view.settleUntil = 0;
+  for (const w of [256, 220, 180, 160, 140, 120, 120, 300, 385]) view.sized(w, cx);
+  assert.deepEqual([state["sidebar.collapsed"], state["sidebar.width"], sizes.length, view.width], [false, 256, 0, 385], "wide enough, a drag changes the width and nothing else");
+  view.sized(100, cx);
+  assert.deepEqual([state["sidebar.collapsed"], state["sidebar.width"], sizes.at(-1)], [true, 256, 76], "past the minimum it folds, remembering the width it had");
+  view.sized(200, cx);
+  assert.equal(state["sidebar.collapsed"], true, "the sizes while the fold lands are not a drag");
+  view.settleUntil = 0;
+  view.sized(90, cx);
+  assert.equal(state["sidebar.collapsed"], true, "the rail dragged a little stays the rail");
+  view.sized(200, cx);
+  assert.deepEqual([state["sidebar.collapsed"], state["sidebar.width"], sizes.at(-1)], [false, 200, 200], "dragged to the minimum or wider it opens there");
 });
 
 test("kanso-spaces.sidebar folds an open sidebar to the rail and opens a folded one", async () => {
   const state = { "sidebar.width": 300 }, sizes = [];
-  let tree = { id: "root", resizable: true, children: [{ id: "sidebar", min: 120 }, { id: "strip-map" }] };
-  const { view } = await spaces({
-    shared: (key) => clone(state[key] ?? null), setShared: (key, value) => { state[key] = clone(value); },
-    layout: () => clone(tree), window: () => ({ platform: "macos" }),
-    run: (command, args) => { if (command === "layout.set") tree = clone(args.layout); if (command === "layout.resize") sizes.push(args.px); },
-  });
+  const { view } = await spaces(laidOut(state, 120, sizes));
   view.width = 280;
   view.command("sidebar");
   assert.deepEqual([state["sidebar.collapsed"], state["sidebar.width"], sizes.at(-1)], [true, 280, 76]);
   view.command("sidebar");
   assert.deepEqual([state["sidebar.collapsed"], sizes.at(-1)], [false, 280]);
+});
+
+test("collapsed on Status or Threads, the rail draws that view's tiles", async () => {
+  const { host, ids, clear } = recorder();
+  const spaces = [{ id: "sp1", name: "app", folder: "/w", machine: null, active: true, tabs: [{ id: "tab1" }] }];
+  const agent = (address, status, seq) => ({ address, pane: `p${seq}`, tab: "tab1", space: "sp1", space_name: "app", status, program: { agent: true, name: "Claude Code" }, title: address, seq });
+  const { Spaces } = await loadSidebar(host, { shared: (key) => (key === "sidebar.collapsed" ? true : null), spaces: () => spaces, agents: () => [agent("t1", "blocked", 1), agent("t2", "working", 2)] });
+  const view = withParts(Object.assign(new Spaces(), mountedState({ shown: new Set(["sp1"]), threads: {}, threadGroup: true })));
+  const tiles = (shown) => { view.view = shown; view.redraw(); clear(); view.render(); return ids.filter((id) => /^(space-sp1|rail-section-|rail-thread-)/.test(id)); };
+  assert.deepEqual(tiles("agents"), ["rail-section-blocked", "rail-section-working"]);
+  assert.deepEqual(tiles("threads"), ["rail-thread-project-sp1"]);
+});
+
+test("expanded then collapsed, the rail keeps the view, the project you are in and what was folded", async () => {
+  const spaces = [{ id: "sp1", name: "app", folder: "/w", machine: null, active: true, tabs: [{ id: "tab1" }] }, { id: "sp2", name: "web", folder: "/v", machine: null, active: false, tabs: [{ id: "tab2" }] }];
+  const agent = (address, space, status, seq) => ({ address, pane: `p${seq}`, tab: `tab${seq}`, space, space_name: space, status, program: { agent: true, name: "Claude Code" }, title: address, seq });
+  const cases = [
+    { view: "spaces", folds: { agentsFolded: new Set(["sp2"]) }, rail: ["space-sp1", "space-sp2"], chosen: ["space-sp1"] },
+    { view: "agents", folds: { sectionsFolded: new Set(["working"]) }, rail: ["rail-section-blocked", "rail-section-working"], chosen: [] },
+  ];
+  for (const { view: shown, folds, rail, chosen } of cases) {
+    const state = { "sidebar.collapsed": false, "sidebar.width": 280 };
+    const { host, ids, chosen: picked, clear } = recorder();
+    const { Spaces } = await loadSidebar(host, { ...laidOut(state, 76), spaces: () => spaces, agents: () => [agent("t1", "sp1", "blocked", 1), agent("t3", "sp2", "working", 2)] });
+    const view = withParts(Object.assign(new Spaces(), mountedState({ shown: new Set(["sp1", "sp2"]), view: shown, ...folds })));
+    const draw = () => { view.redraw(); clear(); view.render(); return ids.filter((id) => /^space-agent-|^space-sp|^rail-section-/.test(id)); };
+    const open = draw();
+    assert.deepEqual([open.includes("space-agent-t1"), open.includes("space-agent-t3")], [true, false], `${shown}: open, the folded group hides its row`);
+    view.width = 280;
+    view.command("sidebar");
+    assert.equal(state["sidebar.collapsed"], true);
+    assert.deepEqual(draw(), rail, `${shown}: collapsed, the rail draws the view you were on`);
+    assert.deepEqual(picked.filter((id) => rail.includes(id)), chosen, `${shown}: the project you are in is the one on`);
+    view.command("sidebar");
+    assert.deepEqual(draw(), open, `${shown}: open again, the same rows and the same fold`);
+  }
 });

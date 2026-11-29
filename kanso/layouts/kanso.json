@@ -27,19 +27,6 @@
             "weight": 1
           },
           "min": 90
-        },
-        {
-          "id": "sidebar-footer",
-          "type": "block",
-          "content": {
-            "mod": "kanso-chrome",
-            "props": {
-              "footer": true
-            }
-          },
-          "size": {
-            "px": 156
-          }
         }
       ],
       "size": {
@@ -84,7 +71,7 @@
                           "mod": "kanso-strip"
                         },
                         "reveal": "always",
-                        "height": 34,
+                        "height": 36,
                         "position": "top"
                       },
                       "background": "background",
@@ -127,7 +114,7 @@
           "id": "status-row",
           "type": "row",
           "size": {
-            "px": 26
+            "px": 28
           },
           "resizable": false,
           "children": [
@@ -192,5 +179,8 @@
   ],
   "preview": "layouts/kanso.png",
   "terminal_menu": "kanso-menu",
+  "link_handlers": [
+    "kanso-panel"
+  ],
   "toast": "kanso-toast"
 }

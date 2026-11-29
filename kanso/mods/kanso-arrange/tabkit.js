@@ -1,4 +1,5 @@
 import { paths } from "./platform-paths.js";
+import { viewerFor } from "./platform-viewer.js";
 // Arrangements and Sleep, by jlopezlira (https://github.com/jlopezlira/herdr-kanso). Apache-2.0.
 // Shared source: npm run sync:share copies it, and a test fails when a copy differs.
 import { spaces, panes, shared, setShared, run, home, hc } from "herdr";
@@ -99,7 +100,9 @@ export async function openInto(p, cx, tabId) {
   const seen = new Set(panes().map((q) => q.pane));
   setShared("strip.intent", { dir: "right", from, at: Date.now() });
   run("pane.focus", { pane: from });
-  run("terminal.open", { folder: p.cwd || undefined, ...(p.argv ? { argv: p.argv } : {}), place: "right" });
+  const machine = spaces().find((sp) => sp.tabs.some((t) => t.id === tabId))?.machine ?? null;
+  const argv = p.argv ? (await viewerFor(machine))(p.argv) : null;
+  run("terminal.open", { folder: p.cwd || undefined, ...(argv ? { argv } : {}), place: "right" });
   try { return (await newPane(seen, cx, tabId, p.resume ?? null)).pane; }
   catch (e) { throw new OpenError(e, { pending: 1 }); }
 }
@@ -117,7 +120,6 @@ export const opening = (name) => `${name} (opening ${Math.random().toString(36).
 export async function openTab(a, cx, { space: given = null, create = null, progress = () => {}, before = async () => {} } = {}) {
   const flat = a.cols.flatMap((c, ci) => c.panes.map((p, ri) => ({ ...p, ci, ri })));
   if (!flat.length) throw new Error("nothing to open");
-  const opts = (p) => ({ folder: p.cwd || undefined, ...(p.argv ? { argv: p.argv } : {}) });
   const fresh = !given && create ? await (async () => {
     const { key, ...args } = create;
     const had = new Set(spaces().map((sp) => sp.id)), mine = opening(args.name);
@@ -136,6 +138,8 @@ export async function openTab(a, cx, { space: given = null, create = null, progr
   const space = given ?? fresh?.space ?? null;
   const starter = fresh?.starter ?? null, made = fresh?.space.id ?? null;
   if (!space) throw new Error("no space to open it in");
+  const viewed = await viewerFor(space.machine);
+  const opts = (p) => ({ folder: p.cwd || undefined, ...(p.argv ? { argv: viewed(p.argv) } : {}) });
   progress(`Opening 1 of ${flat.length}`);
   // The new tab is matched by its unique temp name, never one opening elsewhere.
   const had = new Set((spaces().find((sp) => sp.id === space.id)?.tabs ?? []).map((t) => t.id)), mine = opening(a.name);
@@ -206,6 +210,10 @@ export async function openTab(a, cx, { space: given = null, create = null, progr
       return { ...st, ids };
     });
   }, started);
+  // The tab you were on is closed once it is sure nothing opened landed on it.
+  const closeStarter = async () => {
+    if (starter && (await untouched(starter))) run("tab.close", { id: starter, confirmed: true });
+  };
   if (end.failed) {
     // Only what is provably ours is closed; a late pane can't be told from one you opened, so it stays, counted as pending.
     await cx.sleep(3000);
@@ -220,7 +228,7 @@ export async function openTab(a, cx, { space: given = null, create = null, progr
     const settle = async () => {
       if (made && !end.ids.length && (await onlyStarter())) { run("space.close", { id: made, confirmed: true }); return 0; }
       const cleared = end.tab ? false : await closeLate();
-      if (starter && (await untouched(starter))) run("tab.close", { id: starter, confirmed: true });
+      await closeStarter();
       return cleared ? 0 : left;
     };
     const pending = await settle();
@@ -230,6 +238,6 @@ export async function openTab(a, cx, { space: given = null, create = null, progr
   await cx.sleep(150);
   setShared("strip.req", { op: "widths", per: a.per, cols: ids.map((col, ci) => ({ pane: col[0], w: a.cols[ci].w })), n: Date.now() + Math.random() });
   run("pane.focus", { pane: ids[0][0] });
-  if (starter && (await untouched(starter))) run("tab.close", { id: starter, confirmed: true });
+  await closeStarter();
   return ids;
 }

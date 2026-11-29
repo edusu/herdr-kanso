@@ -171,8 +171,8 @@ function pricer(catalog, overrides, rows) {
 
 const pad = (n) => String(n).padStart(2, "0");
 const dayKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const MONTHS_LONG = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const MONTHS = MONTHS_LONG.map((name) => name.slice(0, 3));
 
 function parseDay(day) {
   const [y, m, d] = String(day).split("-").map(Number);
@@ -296,11 +296,8 @@ function liveCosts(rows, live, price, labels) {
   if (!live?.size) return [];
   const items = rows.flatMap((row) => {
     if (!live.has(row.session)) return [];
-    const tokens = row.tokens ?? {};
-    const count = sumTokens(tokens);
-    if (!count) return [];
-    const rate = price(row.provider, row.model, row.harness);
-    return [{ row, tokens, count, usd: rate ? estimate(tokens, rate).usd : 0 }];
+    const item = pricedRow(row, price);
+    return item ? [item] : [];
   });
   const sessions = groupInto(items, (item) => item.row.session, (group) => ({
     session: group[0].row.session,
@@ -385,6 +382,13 @@ function breakdownDetail(b, { title, ticket, project, usd, tokens }) {
   };
 }
 
+function monthOf(rows, price, today) {
+  const month = costRange("month", 0, today, null);
+  const items = rows.filter((row) => row.day >= month.start && row.day <= month.end).map((row) => pricedRow(row, price)).filter(Boolean);
+  const byProvider = Object.fromEntries([...Map.groupBy(items, (item) => item.row.provider)].map(([provider, group]) => [provider, sumOf(group, usdOf)]));
+  return { start: month.start, name: MONTHS_LONG[parseDay(month.start).getMonth()], day: parseDay(today).getDate(), days: parseDay(month.end).getDate(), byProvider };
+}
+
 /** Pasted-image markers say nothing about the task. */
 function cleanTitle(text) {
   return String(text ?? "").replace(/\[Image #\d+\]\s*/g, "").trim() || String(text ?? "");
@@ -399,14 +403,11 @@ export function deriveCosts(rows, { catalog, overrides, labels, options = {}, to
   const model = options.model && options.model !== "all" ? options.model : null;
 
   const priced = rows.flatMap((row) => {
-    const tokens = row.tokens ?? {};
-    const count = sumTokens(tokens);
-    if (!count) return [];
-    const rate = price(row.provider, row.model, row.harness);
-    const { usd, unpriced } = rate ? estimate(tokens, rate) : { usd: 0, unpriced: count };
+    const item = pricedRow(row, price);
+    if (!item) return [];
     const inPrevious = previous && row.day >= previous.start && row.day <= previous.end;
     const inRange = row.day >= range.start && row.day <= range.end;
-    return inRange || inPrevious ? [{ row, tokens, count, rate, usd, unpriced, inRange }] : [];
+    return inRange || inPrevious ? [{ ...item, inRange }] : [];
   });
 
   // Facets ignore their own filter so the menu always lists every choice.
@@ -437,7 +438,7 @@ export function deriveCosts(rows, { catalog, overrides, labels, options = {}, to
 
   const projects = groupInto(current, (item) => item.row.project, (group) => ({
     sessions: new Set(group.map((item) => item.row.session)),
-    usd: sumOf(group, usdOf), tokens: sumOf(group, countOf), unpriced: sumOf(group, unpricedOf),
+    ...costTotals(group),
   }));
 
   const models = groupInto(current, (item) => item.row.model, (group) => ({
@@ -448,7 +449,7 @@ export function deriveCosts(rows, { catalog, overrides, labels, options = {}, to
     output: sumOf(group, (item) => item.tokens.output || 0),
     cacheRead: sumOf(group, (item) => item.tokens.cacheRead || 0),
     cacheWrite: sumOf(group, (item) => item.tokens.cacheWrite || 0),
-    usd: sumOf(group, usdOf), tokens: sumOf(group, countOf), unpriced: sumOf(group, unpricedOf),
+    ...costTotals(group),
   }));
 
   const taskKey = (item) => {
@@ -471,7 +472,7 @@ export function deriveCosts(rows, { catalog, overrides, labels, options = {}, to
       first: earliest(days),
       last: latest(days),
       breakdown: breakdownOf(group),
-      usd: sumOf(group, usdOf), tokens: sumOf(group, countOf), unpriced: sumOf(group, unpricedOf),
+      ...costTotals(group),
     };
   });
 
@@ -480,8 +481,6 @@ export function deriveCosts(rows, { catalog, overrides, labels, options = {}, to
   const sessions = total.sessions.size;
   const taskList = [...tasks.values()].toSorted(byUsd);
   const plans = overrides?.plans ?? [];
-  const planMonthly = plans.reduce((sum, plan) => sum + plan.usdPerMonth, 0);
-  const planUsd = planMonthly * range.months;
 
   const change = previous && previousUsd > 0 ? (total.usd - previousUsd) / previousUsd : null;
   const perMonth = range.months > 0 ? total.usd / range.months : total.usd;
@@ -518,9 +517,10 @@ export function deriveCosts(rows, { catalog, overrides, labels, options = {}, to
           tip: `in ${intText(total.input)} · out ${intText(total.output)} · cache read ${intText(total.cacheRead)} · cache write ${intText(total.cacheWrite)}${total.unpriced > 0 ? ` · ${intText(total.unpriced)} without a list price` : ""}`,
         },
       ],
-      plan: planMonthly > 0 ? `Your plans cost ${usdText(planUsd)} in this period, so they saved you ${usdText(total.usd - planUsd)}.` : null,
     },
-    range: { period: range.period, start: range.start, end: range.end, label: range.label, unit: range.unit, offset: Number(options.offset) || 0 },
+    month: monthOf(rows, price, today),
+    planList: plans.map((plan) => ({ ...plan })),
+    range: { period: range.period, start: range.start, end: range.end, label: range.label, unit: range.unit, months: range.months, offset: Number(options.offset) || 0 },
     filters: { project: project ?? "all", model: model ?? "all" },
     chart: {
       title: range.unit === "day" ? "Per day" : "Per month",
@@ -581,3 +581,13 @@ export function deriveCosts(rows, { catalog, overrides, labels, options = {}, to
     ],
   };
 }
+
+function pricedRow(row, price) {
+  const tokens = row.tokens ?? {};
+  const count = sumTokens(tokens);
+  if (!count) return null;
+  const rate = price(row.provider, row.model, row.harness);
+  const cost = rate ? estimate(tokens, rate) : { usd: 0, unpriced: count };
+  return { row, tokens, count, rate, ...cost };
+}
+const costTotals = (group) => ({ usd: sumOf(group, usdOf), tokens: sumOf(group, countOf), unpriced: sumOf(group, unpricedOf) });

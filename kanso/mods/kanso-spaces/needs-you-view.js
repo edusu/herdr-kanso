@@ -1,38 +1,46 @@
-import { div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { G, H, R, T, tokens, quietLink, skeleton } from "./ui.js";
-import { waitingReason, queueMessage } from "./needs-you.js";
+import { h_flex, v_flex } from "gpui-base";
+import { SIDEBAR, sidebarSides, tokens } from "./ui.js";
+import { button, failureBlock, skeletonOf, tooltip } from "./kit.js";
+import { sessionRow } from "./session-row.js";
+import { boundChord } from "./ui-tooltip.js";
+import { programOf } from "./agents.js";
+import { waitingReason, queueMessage, cantReach } from "./needs-you.js";
 
-export function queueLabel(queue, collapsed, empty) {
-  if (empty) return queueMessage(queue.state);
+// The key that goes to the next agent that needs you, named in the count's tooltip.
+const NEXT_NEEDS = "kanso-spaces.needs-you.next";
+
+const AS_IS = Object.freeze({ title: (name) => name, retry: () => {} });
+
+export function queueLabel(queue, collapsed, empty, title = AS_IS.title) {
+  if (empty) return queueMessage(queue, title);
   if (collapsed) return String(queue.rows.length);
   return `Needs you · ${queue.rows.length}`;
 }
 
-export function queueControl(t, queue, collapsed, empty, toggle) {
+// The count: a quiet Button that opens and shuts the queue; its tooltip names the next key.
+export function queueControl(t, queue, collapsed, empty, toggle, title = AS_IS.title) {
   const count = queue.rows.length;
-  if (!count && !empty) return div();
-  const c = tokens(t), spoken = `Needs you: ${count}`;
-  return h_flex().flex_none().px(G.sm).child(quietLink("needs-you-count", queueLabel(queue, collapsed, empty), toggle, c,
-    { size: T.body, label: spoken, color: count ? c.text : c.dim }).tooltip(spoken));
+  if (!count && !empty) return null;
+  const spoken = `Needs you: ${count}`;
+  return sidebarSides(h_flex().flex_none(), SIDEBAR.gutter).child(button({ label: queueLabel(queue, collapsed, empty, title), kind: "quiet", size: "sm", spoken,
+    tip: tooltip({ label: spoken, chord: boundChord(NEXT_NEEDS) }) })("needs-you-count", tokens(t), { onClick: toggle }));
 }
 
-export function queueList(t, queue, rowFor, age, scroll = null) {
+const sessionOf = (row, age, selected) => sessionRow({ program: programOf({ program: row.icon && { icon: row.icon, tint: row.tint } }), name: row.name,
+  activity: waitingReason(row), time: age(row), place: row.project, status: row.status, depth: 0, selected, pinnable: false, menu: false });
+const stateOf = (queue, c, { title, retry }) => [
+  ...(queue.state === "loading" ? [skeletonOf({ shape: "row" })("needs-you-loading", c)] : []),
+  ...(queue.unreachable ?? []).map((name) => failureBlock({ text: cantReach([title(name)]), fix: "Refresh" })(`needs-you-unavailable-${name}`, c, { onClick: (cx) => retry(name, cx) })),
+];
+
+export function queueList(t, queue, rowFor, age, scroll = null, computer = AS_IS) {
+  if (queue.state === "ready" && !queue.rows.length) return null;
   const c = tokens(t);
-  const line = (text, color) => div().text_size(T.body).text_color(color).child(text);
-  return v_flex().id("needs-you-list").flex_1().min_h(0).px(G.sm).gap(G.xs).overflow_y_scrollbar()
+  return sidebarSides(v_flex().id("needs-you-list").flex_1().min_h(0), SIDEBAR.gutter).gap(SIDEBAR.gap).overflow_y_scrollbar()
     .when(Boolean(scroll), (el) => el.track_scroll(scroll))
     .children(queue.rows.map((row) => {
       const { selected, go } = rowFor(row);
-      return quietLink(`needs-you-${row.address}`, "", go, c, { label: `${row.project}, ${row.name}, ${waitingReason(row)}` })
-        .h_auto().min_h(H.control).w_full().px(G.sm).py(G.xs).rounded(R.control)
-        .when(selected, (el) => el.bg(c.selected))
-        .child(v_flex().min_w(0).gap(G.xs)
-          .child(div().truncate().text_size(T.value).text_color(c.text).child(row.name))
-          .child(div().truncate().text_size(T.small).text_color(c.dim).child(row.project))
-          .child(h_flex().gap(G.sm).child(line(waitingReason(row), c.muted)).child(line(age(row), c.dim))));
+      return sessionOf(row, age, selected)(`needs-you-${row.address}`, c, { onClick: go });
     }))
-    .when(queue.state === "loading", (el) => el.child(skeleton(c).row(0, H.control)))
-    .when(queue.state === "unavailable" || (!queue.rows.length && queue.state === "ready"),
-      (el) => el.child(line(queueMessage(queue.state), c.dim)));
+    .children(stateOf(queue, c, computer));
 }

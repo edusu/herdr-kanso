@@ -1,8 +1,9 @@
 // The update channel: what the shell is given, what the toast says, and the What's new row.
+import { loadUpdater, loadSettings, loadTabs } from "./mod-fixtures.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hostInstall } from "../kanso/mods/kanso-chrome/release.js";
-import { context, load, tape } from "./helpers.mjs";
+import { context, success, failure, storeShared, tickingContext, settingsTape, settingsView } from "./helpers.mjs";
 
 const listing = [
   "a\trefs/tags/v3.29.0",
@@ -16,36 +17,38 @@ function updaterHost({ store, toasts = [], version = "3.30.0", onExec }) {
   return {
     appHome: () => "/app",
     layout: () => null,
-    shared: (key) => store[key],
-    setShared: (key, value) => { store[key] = value; },
+    ...storeShared(store),
     notify: (note) => { toasts.push(note); return String(toasts.length); },
     readTextFile: async () => `{"version":"${version}"}`,
     exec: async (command, args) => {
       if (onExec) return onExec(command, args);
-      return command === "git" ? { code: 0, stdout: listing, stderr: "" } : { code: 0, stdout: "", stderr: "" };
+      return command === "git" ? success(listing) : success("");
     },
   };
 }
+
+// An updater on 3.30.0, and a context to run it in.
+const installedAt = (Updater) => ({ updater: Object.assign(new Updater(), { installed: "3.30.0" }), cx: context().cx });
+const updaterWith = async (options) => (await loadUpdater(updaterHost(options))).Updater;
 
 test("A prerelease download uses the tag, and the version check wants X.Y.Z", async () => {
   const store = { "kanso.update": { channel: "beta", tag: "3.30.0-beta.1", latest: "3.30.0-beta.2", autoCheck: true } };
   const urls = [];
   const sh = [];
-  const { Updater } = await load("kanso-chrome/update.js", ["Updater"], updaterHost({
+  const Updater = await updaterWith({
     store,
     onExec: async (command, args) => {
-      if (command === "curl") { urls.push(args.at(-1)); return { code: 1, stdout: "", stderr: "" }; }
+      if (command === "curl") { urls.push(args.at(-1)); return failure(""); }
       if (command === "sh") { sh.push(args); return { code: String(args[1]).startsWith("dir=") ? 1 : 0, stdout: "", stderr: "could not start" }; }
-      return { code: 0, stdout: "", stderr: "" };
+      return success("");
     },
-  }));
-  const updater = new Updater();
-  updater.installed = "3.30.0";
-  const { cx } = context();
+  });
+  const { updater, cx } = installedAt(Updater);
   await updater.install(cx);
   const spec = hostInstall("3.30.0-beta.2", "3.30.0");
   const launch = sh.find((args) => String(args[1]).startsWith("dir="));
-  assert.equal(launch[6], `https://github.com/jlopezlira/herdr-kanso/archive/refs/tags/v${spec.tag}.tar.gz`);
+  const tag = `v${spec.tag}`;
+  assert.equal(launch[6], `https://github.com/jlopezlira/herdr-kanso/releases/download/${tag}/kanso-${tag}.tar.gz`);
   assert.equal(launch[10], spec.want);
   assert.equal(launch[11], spec.from);
   assert.equal(spec.want, "3.30.0");
@@ -55,15 +58,13 @@ test("A prerelease download uses the tag, and the version check wants X.Y.Z", as
 
 test("A finished install records its tag when version.json is that version", async () => {
   const store = { "kanso.update": { channel: "beta", tag: "3.30.0-beta.1" } };
-  const { Updater } = await load("kanso-chrome/update.js", ["Updater"], updaterHost({ store }));
-  const updater = new Updater();
-  updater.installed = "3.30.0";
-  const { cx } = context();
+  const Updater = await updaterWith({ store });
+  const { updater, cx } = installedAt(Updater);
   await updater.report(cx, "ok", "", { version: "3.30.0-beta.2" });
   assert.equal(store["kanso.update"].tag, "3.30.0-beta.2");
 
   const moved = { "kanso.update": { tag: "3.30.0-beta.2" } };
-  const { Updater: Again } = await load("kanso-chrome/update.js", ["Updater"], updaterHost({ store: moved, version: "3.31.0" }));
+  const { Updater: Again } = await loadUpdater(updaterHost({ store: moved, version: "3.31.0" }));
   const next = new Again();
   await next.report(cx, "ok", "", { version: "3.30.0-beta.2" });
   assert.equal(next.installed, "3.31.0");
@@ -74,7 +75,7 @@ test("The toast names the tag, and Stable never offers an older release", async 
   const look = async (state, version) => {
     const store = { "kanso.update": { autoCheck: true, ...state } };
     const toasts = [];
-    const { Updater } = await load("kanso-chrome/update.js", ["Updater"], updaterHost({ store, toasts, version }));
+    const { Updater } = await loadUpdater(updaterHost({ store, toasts, version }));
     const updater = new Updater();
     const { cx } = context();
     await updater.check(cx, true, true);
@@ -82,47 +83,79 @@ test("The toast names the tag, and Stable never offers an older release", async 
   };
   const early = await look({ channel: "beta", tag: "3.30.0-beta.1" }, "3.30.0");
   assert.equal(early.toasts[0].title, "kansō 3.31.0-beta.1 is available");
-  assert.match(early.toasts[0].body, /You have 3.30.0-beta.1/);
+  assert.equal(early.updater.current(), "3.30.0-beta.1");
 
   const stable = await look({ tag: "3.30.0-beta.2" }, "3.30.0");
   assert.equal(stable.toasts[0].title, "kansō 3.30.0 is available");
-  assert.match(stable.toasts[0].body, /You have 3.30.0-beta.2/);
+  assert.equal(stable.updater.current(), "3.30.0-beta.2");
   assert.equal(stable.toasts.some((note) => note.title.includes("beta")), false);
 
   const ahead = await look({ tag: "3.31.0-beta.1" }, "3.31.0");
   assert.equal(ahead.updater.available(), null);
   assert.equal(ahead.toasts[0].title, "kansō is up to date");
-  assert.match(ahead.toasts[0].body, /You have 3.31.0-beta.1/);
+  assert.equal(ahead.updater.current(), "3.31.0-beta.1");
 });
 
+const tabBarOn = async (host, state = {}) => {
+  const { Tabs } = await loadTabs(host);
+  const { Updater } = await loadUpdater(host);
+  return Object.assign(new Tabs(), { updater: Object.assign(new Updater(), state) });
+};
+
 test("Choosing Early looks again, and Stable stays the default until then", async () => {
-  const store = { "kanso.update": { autoCheck: true, tag: "3.30.0-beta.2", latest: "3.29.0" } };
+  const store = {
+    "kanso.update": { autoCheck: true, tag: "3.30.0-beta.2", latest: "3.29.0" },
+    "kanso.pieces": { "toast.update": "hide" },
+  };
+  const toasts = [], commands = [];
   let asked = 0;
-  const { Updater } = await load("kanso-chrome/update.js", ["Updater"], updaterHost({
+  const host = updaterHost({
     store,
+    toasts,
     onExec: async (command) => {
-      if (command === "git") { asked += 1; return { code: 0, stdout: listing, stderr: "" }; }
-      return { code: 0, stdout: "", stderr: "" };
+      if (command === "git") { asked += 1; return success(listing); }
+      return success("");
     },
-  }));
-  const updater = new Updater();
-  const timers = [];
-  const { cx, drain } = context();
-  cx.timer = { every(ms, fn) { timers.push({ ms, fn }); } };
-  updater.start(cx);
+  });
+  const tabBar = await tabBarOn(host);
+  const { cx, drain } = tickingContext([]);
+  tabBar.updater.start(cx);
   await drain();
-  const seen = asked;
-  const fit = timers.filter((timer) => timer.ms === 1500);
-  assert.equal(fit.length, 1);
-  fit[0].fn(cx);
+  assert.equal(asked, 1, "startup checks once");
+  assert.equal(tabBar.updater.channel(), "stable");
+  assert.equal(tabBar.updater.available(), "3.30.0");
+
+  const { ui, settings } = await settingsOf(store, (command) => {
+    commands.push({ command, channel: store["kanso.update"].channel });
+    cx.spawn(() => tabBar.barCommand(command, cx));
+  });
+  settings.updatesPage(colors(), colors());
+  ui.handlers.get("updates-channel-stable")(null, cx);
   await drain();
-  assert.equal(asked, seen, "the first look at the channel does not check again");
-  store["kanso.update"] = { ...store["kanso.update"], channel: "beta" };
-  fit[0].fn(cx);
+  assert.equal(asked, 1, "choosing the current channel does not check again");
+
+  ui.handlers.get("updates-channel-beta")(null, cx);
   await drain();
-  assert.equal(asked, seen + 1);
-  assert.equal(updater.available(), "3.31.0-beta.1");
-  assert.equal(updater.channel(), "beta");
+  assert.deepEqual(commands, [{ command: "kanso-tabs.channel", channel: "beta" }]);
+  assert.equal(asked, 2, "Early checks without waiting for a timer");
+  assert.equal(tabBar.updater.available(), "3.31.0-beta.1");
+  assert.deepEqual(toasts, [], "the channel check respects hidden update toasts");
+});
+
+test("Changing the channel leaves the tab bar free for the next command while GitHub answers", async () => {
+  const store = { "kanso.update": { autoCheck: true, channel: "beta", tag: "3.30.0-beta.2", latest: "3.29.0" }, "kanso.pieces": { "toast.update": "hide" } };
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  const host = updaterHost({ store, onExec: async (command) => { if (command === "git") await held; return command === "git" ? success(listing) : success(""); } });
+  const tabBar = await tabBarOn(host, { installed: "3.30.0" });
+  const { cx, drain } = tickingContext([]);
+  const waited = new Promise((resolve) => { setTimeout(() => resolve("held"), 200); });
+  const handled = await Promise.race([tabBar.barCommand("kanso-tabs.channel", cx).then(() => "free"), waited]);
+  assert.equal(handled, "free", "the command returns before GitHub answers");
+  assert.equal(tabBar.updater.available(), null);
+  answer();
+  await drain();
+  assert.equal(tabBar.updater.available(), "3.31.0-beta.1", "the look still lands");
 });
 
 const colors = () => ({
@@ -131,34 +164,28 @@ const colors = () => ({
   ansi2: "#070", hover: "#eee",
 });
 
-async function settingsOf(store) {
-  const ui = tape();
-  ui.host.Toggle = { new: (id) => ui.host.Button.new(id) };
-  const { Settings } = await load("kanso-settings/main.js", ["Settings"], {
-    ...ui.host,
+async function settingsOf(store, run = () => {}) {
+  const ui = settingsTape();
+  const settings = await settingsView(loadSettings, ui, {
+    run,
     theme: colors,
     props: () => ({}),
-    shared: (key) => store[key],
-    setShared: (key, value) => { store[key] = value; },
+    ...storeShared(store),
     appHome: () => "/app",
     keys: () => [],
-    run: () => {},
-    closeOverlay: () => {},
   });
-  const settings = new Settings();
-  settings.page = "news";
+  settings.page = "updates";
   settings.handle = {};
-  settings.news = { entries: [], error: null, from: null };
   settings.installed = "3.30.0";
   return { ui, settings };
 }
 
 const drawn = (ui) => ui.texts.join("");
 
-test("What's new offers Stable or Early, and Early is the only place that asks for a star", async () => {
+test("Updates offers Stable or Early, and Early is the only place that asks for a star", async () => {
   const store = { "kanso.update": { autoCheck: true } };
   const { ui, settings } = await settingsOf(store);
-  settings.newsPage(colors(), colors());
+  settings.updatesPage(colors(), colors());
   assert.equal(settings.shown(), "3.30.0");
   assert.match(drawn(ui), /Updates/);
   assert.match(drawn(ui), /Stable/);
@@ -180,7 +207,7 @@ test("What's new offers Stable or Early, and Early is the only place that asks f
 
   ui.texts.length = 0;
   ui.handlers.clear();
-  settings.newsPage(colors(), colors());
+  settings.updatesPage(colors(), colors());
   assert.equal(drawn(ui).includes("until Stable reaches it"), false);
   assert.match(drawn(ui), /Early gets changes before they are tested by everyone\. If kansō is useful to you, Star on GitHub helps others find it\./);
   ui.handlers.get("updates-star")(null, cx);
@@ -194,4 +221,17 @@ test("What's new offers Stable or Early, and Early is the only place that asks f
   assert.match(drawn(ui), /You stay on 3.30.0-beta.2 until Stable reaches it/);
   assert.equal(drawn(ui).includes("Star on GitHub"), false);
   assert.match(drawn(ui), /3\.30\.0-beta\.2/);
+});
+
+test("At start the tab bar brings the agents' to-do rule up to date, except on Windows", async () => {
+  const calls = [];
+  const exec = async (program, args) => { calls.push([program, ...args]); return { code: 0, stdout: "", stderr: "" }; };
+  const on = async (platform) => {
+    const { Tabs } = await loadTabs({ exec, appHome: () => "/app", window: () => ({ platform }) });
+    await new Tabs().refreshTodoRule();
+  };
+  await on("macos");
+  assert.deepEqual(calls, [["sh", "/app/mods/kanso-panel/kanso-todo", "refresh"]]);
+  await on("windows");
+  assert.equal(calls.length, 1);
 });

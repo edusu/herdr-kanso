@@ -1,9 +1,10 @@
 // Beta, release candidate and stable tags: which is newer, and which run may publish one.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { channelOf, compareReleases, hostInstall, installedRelease, newestTag, offerRelease, parseRelease, stableStay } from "../kanso/mods/kanso-chrome/release.js";
-import { planRelease } from "../scripts/release-plan.mjs";
+import { planRelease, prepareCandidate } from "../scripts/release-plan.mjs";
 
 const order = ["1.0.0-beta.1", "1.0.0-beta.2", "1.0.0-beta.10", "1.0.0-rc.1", "1.0.0-rc.2", "1.0.0", "1.0.1-beta.1", "1.1.0-rc.1", "1.1.0", "2.0.0-beta.1", "2.0.0"];
 
@@ -22,35 +23,117 @@ test("A beta is older than its release candidate, and both are older than the st
   assert.deepEqual(parseRelease("1.2.3"), { major: 1, minor: 2, patch: 3, channel: null, n: null });
 });
 
-const beta = (over = {}) => planRelease({ kind: "beta", branch: "develop", version: "1.2.0", tags: ["1.1.0"], installedChangedSince: () => true, ...over });
+const stableLog = "## [1.1.0] - 2026-11-01\n\n### Added\n\n- Stable.\n";
+const pendingLog = `# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Feature.\n\n${stableLog}`;
+const beta = (over = {}) => planRelease({ kind: "beta", branch: "develop", version: "1.1.0", changelog: pendingLog, tags: ["1.1.0"], installedChangedSince: () => true, ...over });
 
-test("A beta is the next number for that version, and it is skipped when nothing installed changed", () => {
+test("A beta computes its version from stable and Unreleased, and continues existing numbers", () => {
   const seen = [];
   assert.deepEqual(beta({ installedChangedSince: (tag) => { seen.push(tag); return true; } }), { action: "release", tag: "v1.2.0-beta.1", title: "Kanso 1.2.0-beta.1", prerelease: true, message: "publish v1.2.0-beta.1" });
-  assert.deepEqual(seen, ["1.1.0"], "the first beta is compared with the newest stable tag");
-  assert.deepEqual(beta({ installedChangedSince: () => false }), { action: "skip", message: "what Kanso installs has not changed since v1.1.0; no beta." });
+  assert.deepEqual(seen, ["1.1.0"]);
+  assert.equal(beta({ tags: ["v1.1.0", "v1.2.0-beta.1", "1.2.0-beta.2", "v1.2.0-beta.13"] }).tag, "v1.2.0-beta.14");
   const again = [];
-  assert.equal(beta({ tags: ["v1.1.0", "v1.2.0-beta.1", "1.2.0-beta.2", "v1.2.0-beta.10", "v1.2.0-rc.3"], installedChangedSince: (tag) => { again.push(tag); return true; } }).tag, "v1.2.0-beta.11");
-  assert.deepEqual(again, ["1.2.0-beta.10"], "a release candidate is not the mark a beta compares against");
+  assert.equal(beta({ tags: ["1.1.0", "1.2.0-beta.10"], installedChangedSince: (tag) => { again.push(tag); return true; } }).tag, "v1.2.0-beta.11");
+  assert.deepEqual(again, ["1.2.0-beta.10"]);
+  for (const [category, next] of [["Removed", "2.0.0"], ["Breaking", "2.0.0"], ["Deprecated", "1.2.0"], ["Fixed", "1.1.1"], ["Changed", "1.1.1"], ["Security", "1.1.1"]]) {
+    assert.equal(beta({ changelog: pendingLog.replace("### Added", `### ${category}`) }).tag, `v${next}-beta.1`);
+  }
+  assert.equal(beta({ version: "3.30.0", tags: ["v3.30.0", "v3.31.0-beta.13"], changelog: pendingLog.replaceAll("1.1.0", "3.30.0") }).tag, "v3.31.0-beta.14");
+});
+
+test("A beta skips unchanged installs and missing entries, and refuses the wrong branch or missing stable baseline", () => {
+  assert.deepEqual(beta({ installedChangedSince: () => false }), { action: "skip", message: "what Kanso installs has not changed since v1.1.0; no beta." });
   assert.equal(beta({ tags: ["1.1.0", "1.2.0-beta.2"], installedChangedSince: () => false }).action, "skip");
-  assert.equal(beta({ tags: ["1.1.0", "1.2.0-beta.1", "1.2.0-beta.4"] }).tag, "v1.2.0-beta.5", "a missing number is not reused");
-  let called = false;
-  assert.equal(beta({ tags: [], installedChangedSince: () => { called = true; return false; } }).tag, "v1.2.0-beta.1");
-  assert.equal(called, false, "with no earlier tag there is nothing to compare");
-  called = false;
-  assert.deepEqual(beta({ tags: ["v1.2.0", "1.2.0-beta.1"], installedChangedSince: () => { called = true; return true; } }), { action: "skip", message: "v1.2.0 is already stable; no beta." });
-  assert.equal(called, false);
+  assert.deepEqual(beta({ changelog: stableLog }), { action: "skip", message: "no Unreleased entries; no beta." });
+  assert.equal(beta({ tags: [] }).action, "fail");
   assert.deepEqual(beta({ branch: "main" }), { action: "fail", message: "a beta is published only from develop (this is main)" });
   assert.match(beta({ branch: "" }).message, /unknown branch/);
   assert.equal(beta({ version: "1.2.0-beta.1" }).action, "fail");
 });
 
-test("A release candidate is published only from develop, and never for a version that is already stable", () => {
-  let called = false;
-  assert.deepEqual(planRelease({ kind: "rc", branch: "develop", version: "1.2.0", tags: ["1.1.0", "1.2.0-beta.4", "v1.2.0-rc.1", "1.2.0-rc.2"], installedChangedSince: () => { called = true; return false; } }), { action: "release", tag: "v1.2.0-rc.3", title: "Kanso 1.2.0-rc.3", prerelease: true, message: "publish v1.2.0-rc.3" });
-  assert.equal(called, false, "a release candidate is cut by hand, even when the files match a beta");
-  assert.deepEqual(planRelease({ kind: "rc", branch: "develop", version: "1.2.0", tags: ["v1.2.0"], installedChangedSince: () => true }), { action: "fail", message: "v1.2.0 is already stable; refusing a release candidate" });
-  assert.match(planRelease({ kind: "rc", branch: "main", version: "1.2.0", tags: [], installedChangedSince: () => true }).message, /only from develop/);
+const beforeCandidate = ["1.1.0", "1.2.0-beta.1", "1.2.0-beta.2"];
+const afterCandidate = ["1.1.0", "1.2.0-beta.1", "1.2.0-rc.1", "1.2.0-beta.2"];
+const remote = (tags) => tags.map((tag, i) => `${i}\trefs/tags/${/^\d/.test(tag) ? `v${tag}` : tag}`).join("\n");
+
+test("A develop release continues the beta numbers before a release candidate exists", () => {
+  assert.equal(beta({ tags: beforeCandidate }).tag, "v1.2.0-beta.3");
+});
+
+test("A develop release checks changes against the release candidate and publishes the next candidate", () => {
+  const baselines = [];
+  const plan = beta({ tags: afterCandidate, installedChangedSince: (tag) => { baselines.push(tag); return true; } });
+  assert.deepEqual({ tag: plan.tag, baselines }, { tag: "v1.2.0-rc.2", baselines: ["1.2.0-rc.1"] });
+});
+
+test("A develop release skips when the install has not changed since the release candidate", () => {
+  const plan = beta({ tags: afterCandidate, installedChangedSince: (tag) => tag !== "1.2.0-rc.1" });
+  assert.deepEqual(plan, { action: "skip", message: "what Kanso installs has not changed since v1.2.0-rc.1; no beta." });
+});
+
+test("Early selects the tag planned on develop and offers it to users on the previous prerelease", () => {
+  for (const tags of [beforeCandidate, afterCandidate]) {
+    const { tag } = beta({ tags });
+    const previous = newestTag(remote(tags), "beta");
+    const latest = newestTag(remote([...tags, tag]), "beta");
+    assert.equal(latest, tag.slice(1));
+    assert.equal(offerRelease(latest, previous, "beta"), latest);
+  }
+});
+
+test("A develop release stays on the highest prerelease train when the changelog computes a lower version", () => {
+  assert.equal(beta({ tags: [...afterCandidate, "1.3.0-beta.1"] }).tag, "v1.3.0-beta.2");
+  assert.equal(beta({ tags: [...afterCandidate, "2.0.0-rc.1"] }).tag, "v2.0.0-rc.2");
+});
+
+test("The first RC moves Unreleased, fixes the version, and keeps stable history", () => {
+  const input = { version: "1.1.0", changelog: pendingLog, tags: ["v1.1.0", "v1.2.0-beta.13"], date: "2026-11-12" };
+  const candidate = prepareCandidate(input);
+  assert.equal(candidate.version, "1.2.0");
+  assert.equal(candidate.changelog, `# Changelog\n\n## [1.2.0] - 2026-11-12\n\n### Added\n\n- Feature.\n\n${stableLog}`);
+  assert.equal(planRelease({ ...input, kind: "rc", branch: "develop" }).tag, "v1.2.0-rc.1");
+  assert.equal(planRelease({ ...input, kind: "rc", branch: "main" }).action, "fail");
+  assert.equal(planRelease({ ...input, kind: "rc", branch: "develop", changelog: stableLog }).action, "fail");
+});
+
+const firstCandidate = () => prepareCandidate({ version: "1.1.0", changelog: pendingLog, tags: ["1.1.0"], date: "2026-11-02" });
+
+test("Later RCs retain the version when the combined categories need no larger bump", () => {
+  const first = firstCandidate();
+  const tags = ["1.1.0", "1.2.0-beta.13", "1.2.0-rc.1", "v1.2.0-rc.2"];
+  assert.deepEqual(prepareCandidate({ ...first, tags, date: "2026-11-12" }), first, "no entries means no file changes");
+  assert.equal(planRelease({ ...first, tags, kind: "rc", branch: "develop" }).tag, "v1.2.0-rc.3");
+  const pending = "## [Unreleased]\n\n### Fixed\n\n- Bug.\n\n  More detail.\n\n### Added\n\n- Another feature.\n\n";
+  const changelog = first.changelog.replace("## [1.2.0]", `${pending}## [1.2.0]`);
+  const merged = prepareCandidate({ ...first, changelog, tags, date: "2026-11-12" });
+  assert.equal(merged.version, "1.2.0");
+  assert.ok(merged.changelog.includes("## [1.2.0] - 2026-11-02"));
+  assert.ok(merged.changelog.includes("- Feature.\n- Another feature."));
+  assert.ok(merged.changelog.includes("- Bug.\n\n  More detail."));
+  assert.ok(merged.changelog.endsWith(stableLog));
+  assert.ok(!merged.changelog.includes("[Unreleased]"));
+  assert.equal(planRelease({ ...first, changelog, tags, kind: "rc", branch: "develop" }).tag, "v1.2.0-rc.3");
+  assert.equal(beta({ ...first, changelog, tags }).tag, "v1.2.0-rc.3");
+  assert.equal(beta({ ...first, changelog: changelog.replace("### Added\n\n- Another feature.\n\n", ""), tags }).tag, "v1.2.0-rc.3", "Fixed entries keep the candidate's minor version");
+});
+
+test("A later RC recomputes all unreleased entries and renames a minor candidate for Breaking or Removed", () => {
+  const first = firstCandidate();
+  const tags = ["1.1.0", "1.2.0-rc.1", "1.2.0-rc.7"];
+  for (const category of ["Breaking", "Removed"]) {
+    const changelog = first.changelog.replace("## [1.2.0]", `## [Unreleased]\n\n### ${category}\n\n- Old behavior.\n\n## [1.2.0]`);
+    const candidate = prepareCandidate({ ...first, changelog, tags });
+    assert.equal(candidate.version, "2.0.0");
+    assert.ok(candidate.changelog.includes("## [2.0.0]"));
+    assert.ok(!candidate.changelog.includes("## [1.2.0]"));
+    assert.ok(candidate.changelog.includes("- Feature."));
+    assert.ok(candidate.changelog.includes("- Old behavior."));
+    assert.ok(candidate.changelog.endsWith(stableLog));
+    assert.equal(planRelease({ ...first, changelog, tags, kind: "rc", branch: "develop" }).tag, "v2.0.0-rc.1");
+    assert.equal(beta({ ...first, changelog, tags }).tag, "v2.0.0-beta.1");
+  }
+  const patch = prepareCandidate({ version: "1.1.0", changelog: pendingLog.replace("### Added", "### Fixed"), tags: ["1.1.0"] });
+  const changelog = patch.changelog.replace("## [1.1.1]", "## [Unreleased]\n\n### Deprecated\n\n- Old API.\n\n## [1.1.1]");
+  assert.equal(planRelease({ ...patch, changelog, tags: ["1.1.0", "1.1.1-rc.3"], kind: "rc", branch: "develop" }).tag, "v1.2.0-rc.1");
 });
 
 test("A stable tag is published only from main, and a prerelease of that version does not count as it", () => {
@@ -59,33 +142,99 @@ test("A stable tag is published only from main, and a prerelease of that version
   assert.deepEqual(planRelease({ kind: "stable", branch: "develop", version: "1.2.0", tags: [], installedChangedSince: () => true }), { action: "fail", message: "a stable release is published only from main (this is develop)" });
 });
 
+const workflows = new URL("../.github/workflows/", import.meta.url);
+const workflow = (name) => readFile(new URL(name, workflows), "utf8");
+
 test("Workflows publish a beta from develop, a release candidate on demand, and a stable release from main", async () => {
-  const read = (name) => readFile(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
-  const ci = await read("ci.yml");
+  const ci = await workflow("ci.yml");
   assert.match(ci, /branches: \[main, develop\]/);
-  assert.match(ci, /KANSO_BRANCH: \$\{\{ github\.event_name == 'pull_request' && github\.base_ref \|\| github\.ref_name \}\}/);
-  const release = await read("release.yml");
-  assert.match(release, /branches: \[main\]/);
-  assert.match(release, /release-plan\.mjs stable/);
-  assert.doesNotMatch(release, /workflow_dispatch/);
-  assert.doesNotMatch(release, /--prerelease/);
-  const betaWorkflow = await read("beta.yml");
-  assert.match(betaWorkflow, /branches: \[develop\]/);
-  assert.match(betaWorkflow, /release-plan\.mjs beta/);
-  assert.match(betaWorkflow, /--prerelease/);
-  assert.doesNotMatch(betaWorkflow, /workflow_dispatch/);
-  const rc = await read("rc.yml");
+  assert.match(ci, /KANSO_BRANCH: \$\{\{ github\.ref_name \}\}/);
+  const stable = ci.slice(ci.indexOf("\n  stable:"));
+  assert.match(stable, /needs: platform\n    if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/, "a stable release waits for all three platforms");
+  assert.match(stable, /uses: \.\/\.github\/workflows\/release\.yml\n    with:\n      kind: stable\n      branch: main/);
+  assert.doesNotMatch(stable, /--prerelease/);
+  assert.deepEqual((await readdir(workflows)).sort(), ["ci.yml", "pages.yml", "rc.yml", "release.yml"]);
+  const release = await workflow("release.yml");
+  assert.match(release, /^on:\n  workflow_call:\n/m, "the release workflow runs only when CI or the release candidate calls it");
+  assert.doesNotMatch(release, /\n\s*(push|workflow_dispatch|pull_request):/, "no workflow publishes a stable release beside CI");
+  assert.match(release, /INPUT_KIND: \$\{\{ inputs\.kind \}\}/);
+  assert.match(release, /release-plan\.mjs \$INPUT_KIND/);
+  assert.match(release, /INPUT_BRANCH: \$\{\{ inputs\.branch \}\}/);
+  assert.match(release, /test "\$GITHUB_REF_NAME" = "\$INPUT_BRANCH"/);
+  const archive = release.slice(release.indexOf("Tag the archive"), release.indexOf("Commit and tag"));
+  assert.match(archive, /release-tag\.mjs "\$RELEASE_TAG"/);
+  const pushTag = release.slice(release.indexOf("Push the tag"), release.indexOf("Push the commit and tag"));
+  assert.match(pushTag, /git push origin "refs\/tags\/\$RELEASE_TAG"/);
+  assert.doesNotMatch(pushTag, /HEAD:refs\/heads/);
+  const beta = ci.slice(ci.indexOf("\n  beta:"), ci.indexOf("\n  stable:"));
+  assert.match(beta, /needs: platform\n    if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/develop'/, "a beta waits for all three platforms");
+  assert.match(beta, /kind: beta\n      branch: develop/);
+  assert.match(beta, /--prerelease/);
+  assert.match(beta, /tag: archive/);
+  assert.match(beta, /--verify-tag/);
+  assert.doesNotMatch(beta, /--target|HEAD:refs\/heads\/develop/);
+  assert.doesNotMatch(ci, /workflow_dispatch/);
+  const rc = await workflow("rc.yml");
   assert.match(rc, /workflow_dispatch/);
-  assert.match(rc, /release-plan\.mjs rc/);
+  assert.match(rc, /kind: rc --prepare\n      branch: develop/);
+  assert.match(rc, /tag: commit/);
   assert.match(rc, /--prerelease/);
   assert.doesNotMatch(rc, /\n\s*push:/);
-  const pages = await read("pages.yml");
+  const pages = await workflow("pages.yml");
   assert.match(pages, /branches: \[main\]/);
   assert.match(pages, /the site deploys only from main/);
   assert.doesNotMatch(pages, /develop/);
+  const [build, deploy] = pages.split("\n  deploy:");
+  assert.match(build, /upload-pages-artifact/);
+  assert.match(deploy, /needs: build/);
+  assert.match(deploy, /deploy-pages/);
+  assert.doesNotMatch(deploy, /upload-pages-artifact/, "the deploy looks for the artifact from its own job, after the upload has finished");
 });
 
-const remote = (tags) => tags.map((tag, i) => `${i}\trefs/tags/${/^\d/.test(tag) ? `v${tag}` : tag}`).join("\n");
+test("Beta, release candidate and stable workflows pass the required signing secret and publish both signed assets", async () => {
+  const [ci, rc, release] = await Promise.all(["ci.yml", "rc.yml", "release.yml"].map(workflow));
+  const betaAt = ci.indexOf("\n  beta:");
+  const stableAt = ci.indexOf("\n  stable:", betaAt);
+  for (const caller of [ci.slice(betaAt, stableAt), ci.slice(stableAt), rc]) {
+    assert.match(caller, /^    uses: \.\/\.github\/workflows\/release\.yml$/m);
+    assert.match(caller, /^    secrets: inherit$/m);
+  }
+  const jobsAt = release.indexOf("\njobs:");
+  assert.match(release.slice(0, jobsAt),
+    /^    secrets:\n      KANSO_RELEASE_KEY:\n(?:        description: .*\n)?        required: true$/m);
+  const signAt = release.indexOf("      - name: Sign the archive");
+  const publishAt = release.indexOf("      - name: Publish");
+  assert.ok(signAt > jobsAt && publishAt > signAt);
+  const sign = release.slice(signAt, publishAt);
+  const firstPush = release.indexOf("git push");
+  assert.ok(firstPush > signAt, "no tag or branch is pushed before the archive is signed");
+  assert.match(sign, /SIGNING_KEY: \$\{\{ secrets\.KANSO_RELEASE_KEY \}\}/);
+  assert.match(sign, /run: node scripts\/release-sign\.mjs "\$PLAN_TAG" "\$RUNNER_TEMP"/);
+  const publish = release.slice(publishAt);
+  const archive = "$RUNNER_TEMP/kanso-$PLAN_TAG.tar.gz";
+  const command = publish.match(/^        run: gh release create .+$/m)?.[0] ?? "";
+  for (const asset of [archive, `${archive}.sig`]) assert.ok(command.includes(`"${asset}"`));
+});
+
+test("CI runs only on pushes to main and develop, never cancels a run, and every job of every workflow has a time limit", async () => {
+  const ci = await workflow("ci.yml");
+  assert.match(ci, /^on:\n  push:\n    branches: \[main, develop\]\n/m);
+  assert.doesNotMatch(ci, /pull_request|cancel-in-progress/, "pull requests are checked locally before they are opened");
+  for (const name of await readdir(workflows)) {
+    const text = await workflow(name);
+    const jobs = text.slice(text.indexOf("\njobs:")).match(/^  [\w-]+:$/gm);
+    const calls = text.match(/^    uses: \.\/\.github\/workflows\//gm)?.length ?? 0;
+    assert.equal(text.match(/^    timeout-minutes: \d+$/gm)?.length ?? 0, jobs.length - calls, `${name}: a job that calls the release workflow takes its limit`);
+  }
+});
+
+test("Windows runs its tests in three shards, each on its own runner, and the other platforms in one", async () => {
+  const ci = await workflow("ci.yml");
+  for (const n of [1, 2, 3]) assert.match(ci, new RegExp(`os: windows-latest, shard: "${n}/3"`));
+  assert.equal(ci.match(/os: windows-latest/g).length, 3);
+  assert.match(ci, /run: npm test\$\{\{ matrix\.shard && format\(' -- --test-shard=\{0\}', matrix\.shard\) \|\| '' \}\}/);
+});
+
 const mixed = remote(["3.29.0", "3.30.0-beta.1", "3.30.0-beta.2", "3.30.0-rc.1", "3.30.0", "3.31.0-beta.1", "nightly", "v2.0.0-beta"]);
 
 test("Stable takes the newest finished release, and Early takes the newest of beta, rc and stable", () => {
@@ -138,4 +287,20 @@ test("An install is downloaded by its tag and checked as X.Y.Z, and the channel 
   assert.equal(installedRelease("3.31.0", "3.30.0-beta.2"), "3.31.0");
   assert.equal(installedRelease("3.30.0", "nope"), "3.30.0");
   assert.equal(installedRelease("3.30.0-beta.2", null), null);
+});
+
+test("A stable release targets the commit CI tested, passed as its own argument, and the release workflow reads by default", async () => {
+  const [ci, release] = await Promise.all(["ci.yml", "release.yml"].map(workflow));
+  const stable = ci.slice(ci.indexOf("\n  stable:"));
+  assert.doesNotMatch(stable, /options:.*\$/, "an option is never shell text read again");
+  assert.match(release, /^          TARGET: \$\{\{ inputs\.tag == '' && github\.sha \|\| '' \}\}$/m);
+  const command = release.match(/^        run: (gh release create .+)$/m)?.[1] ?? "";
+  const argv = (target) => execFileSync("bash", ["-c", `gh() { printf '%s\\n' "$@"; }; ${command}`], {
+    encoding: "utf8", env: { ...process.env, INPUT_OPTIONS: "", TARGET: target, PLAN_TAG: "v1.0.0", PLAN_TITLE: "t", PLAN_NOTES: "n", RUNNER_TEMP: "/r" },
+  }).trim().split("\n");
+  const stableArgs = argv("0123abcd");
+  assert.equal(stableArgs[stableArgs.indexOf("--target") + 1], "0123abcd");
+  assert.equal(argv("").includes("--target"), false);
+  assert.match(release.slice(0, release.indexOf("\njobs:")), /^permissions:\n  contents: read$/m);
+  assert.match(release, /^  release:\n(?:    .*\n)*?    permissions:\n      contents: write$/m);
 });

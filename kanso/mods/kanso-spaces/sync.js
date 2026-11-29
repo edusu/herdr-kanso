@@ -1,14 +1,13 @@
 // Machine sync: a stable id, peers, and rows moved each way. No machine is in charge.
 import { isOff, machineState } from "./machines.js";
-import { clock, parseOr, reduceSeries } from "./pure.js";
+import { clock, parseOr } from "./pure.js";
 import { paths, pathApi } from "./platform-paths.js";
 
 export const KINDS = ["spend"];
-export const EXCHANGE_MS = 180_000;
+export const EXCHANGE_MS = 12 * 60 * 60 * 1000;
 export const BACKOFF_MAX_MS = 1_800_000;
-export const RETRY_FLOOR_MS = 15_000;
 export const MIN_VERSION = "3.24.0";
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 export const UPDATE_TEXT = "Update kanso there";
 // The sidebar bumps it after a save, so Spend exchanges at once.
 export const SYNC_KICK = "kanso.sync.kick";
@@ -50,8 +49,7 @@ export function identityText(identity) {
 }
 
 export function configFrom(text) {
-  const parsed = parseOr(typeof text === "string" ? text : "", null);
-  const peers = parsed?.peers;
+  const peers = parsedPeers(text);
   return { version: 1, peers: peers && typeof peers === "object" && !Array.isArray(peers) ? peers : {} };
 }
 
@@ -100,8 +98,7 @@ export function rowsText(rows) {
 }
 
 export function statusFrom(text) {
-  const parsed = parseOr(typeof text === "string" ? text : "", null);
-  const peers = parsed?.peers;
+  const peers = parsedPeers(text);
   return peers && typeof peers === "object" && !Array.isArray(peers) ? peers : {};
 }
 
@@ -135,19 +132,27 @@ export function stampName(rows, machine, name) {
   return rows.map((row) => (row.machine === machine ? { ...row, body: { ...row.body, name } } : row));
 }
 
-const tokensText = (costs) => (costs?.hero?.stats ?? []).find((stat) => stat.unit === "tokens")?.value ?? "";
+export const tokensOf = (costs) => (costs?.hero?.stats ?? []).find((stat) => stat.unit === "tokens")?.value ?? "";
 
 export function rowFromCosts(costs, machine, now, options) {
-  const usd = Number(costs?.hero?.usd);
-  const tokens = Number(costs?.hero?.tokens);
+  const filters = costs?.filters ?? {};
+  const range = costs?.range ?? {};
+  const shown = (filters.project ?? "all") === "all" && (filters.model ?? "all") === "all"
+    && (!range.period || (range.period === (options?.cost?.period ?? "month") && (Number(range.offset) || 0) === (Number(options?.cost?.offset) || 0)));
+  if (!shown) return null;
+  const own = costs?.local ?? (costs?.hero ? { ...costs.hero, tokensText: tokensOf(costs), month: costs.month ?? null } : null);
+  const usd = Number(own?.usd);
+  const tokens = Number(own?.tokens);
   if (!machine || !Number.isFinite(usd) || !Number.isFinite(tokens)) return null;
   return {
     machine,
     updated_at: now,
     kind: "spend",
     body: {
-      usd, tokens, value: costs.hero.value ?? "", tokensText: tokensText(costs),
+      usd, tokens, value: own.value ?? "", tokensText: own.tokensText ?? "",
       period: options?.cost?.period ?? "month", offset: Number(options?.cost?.offset) || 0,
+      ...(costs.range?.start ? { start: costs.range.start } : {}),
+      ...(own.month?.start ? { month: { start: own.month.start, byProvider: own.month.byProvider ?? {} } } : {}),
     },
   };
 }
@@ -171,18 +176,18 @@ export function versionBelow(version, min = MIN_VERSION) {
   return i !== undefined && (pa[i] ?? 0) < (pb[i] ?? 0);
 }
 
-export function due(status, now, periodKey) {
+export function due(status, now, periodKey, force = false) {
   const at = Number(status?.at) || 0;
-  if (!at) return true;
+  if (!at || force) return true;
   const failed = status.reason === "unreachable" || status.reason === "update";
   if (failed) return now - at >= delayMs(status.failures);
-  if (periodKey && status.period !== periodKey) return now - at >= RETRY_FLOOR_MS;
+  if (periodKey && status.period !== periodKey) return true;
   return now - at >= EXCHANGE_MS;
 }
 
-export function planExchange({ config, peers, status, now, periodKey, stored = [], live = [] }) {
+export function planExchange({ config, peers, status, now, periodKey, stored = [], live = [], force = false }) {
   return peersOf(peers, stored, live).flatMap((peer) => {
-    if (peer.off || peer.layout !== "ready" || !peerOn(config, peer.id) || !due(status?.[peer.id], now, periodKey)) return [];
+    if (peer.off || peer.layout !== "ready" || !peerOn(config, peer.id) || !due(status?.[peer.id], now, periodKey, force)) return [];
     return [{ id: peer.id, on: peer.id, name: peer.name, kinds: KINDS }];
   });
 }
@@ -223,15 +228,15 @@ export async function exchangeAll(probe, input) {
   const periodKey = input.periodKey;
   const rows = input.own ? mergeRows(input.rows ?? [], [input.own]) : (input.rows ?? []);
   const status = input.status ?? {};
-  const steps = planExchange({ config: input.config, peers: input.peers, status, now, periodKey, stored: input.stored ?? [], live: input.live ?? [] });
+  const steps = planExchange({ config: input.config, peers: input.peers, status, now, periodKey, stored: input.stored ?? [], live: input.live ?? [], force: Boolean(input.force) });
   if (!steps.length) return { rows, status, ran: false };
-  const done = await reduceSeries(steps, async (state, step) => {
-    const payload = JSON.stringify({ push: push(state.rows), options: input.options, kinds: step.kinds });
+  const payload = JSON.stringify({ push: push(rows), options: input.options, kinds: KINDS });
+  const outcomes = await Promise.all(steps.map(async (step) => {
     const result = await probe(step.on, payload).catch(() => null);
     const parsed = result?.code === 0 ? parseOutcome(result.stdout) : null;
-    const outcome = parsed ?? { reason: result ? "update" : "unreachable" };
-    return applyExchange(state.rows, state.status, step, { ...outcome, self: input.self }, now, periodKey);
-  }, { rows, status });
+    return parsed ?? { reason: result ? "update" : "unreachable" };
+  }));
+  const done = steps.reduce((state, step, i) => applyExchange(state.rows, state.status, step, { ...outcomes[i], self: input.self }, now, periodKey), { rows, status });
   return { ...done, ran: true };
 }
 
@@ -244,7 +249,7 @@ const syncedText = (at, now) => {
 
 const CANNOT = new Map([["update", UPDATE_TEXT], ["unreachable", machineState("unavailable")]]);
 
-// The sidebar's sync icon for a machine; machineVisible decides whether the row shows it.
+// The sidebar's sync icon for a machine; the computer row composition decides whether the row shows it.
 export function syncIcon({ name, config, status, now }) {
   const on = peerOn(config, name);
   const cannot = on ? CANNOT.get(status?.[name]?.reason) : null;
@@ -255,3 +260,5 @@ export function syncIcon({ name, config, status, now }) {
 export function holdsOf(status, stored = [], live = []) {
   return Object.entries(status ?? {}).flatMap(([id, row]) => (row?.reason === "update" && !isOff(id, stored, live) ? [{ id, text: UPDATE_TEXT }] : []));
 }
+
+const parsedPeers = (text) => parseOr(typeof text === "string" ? text : "", null)?.peers;

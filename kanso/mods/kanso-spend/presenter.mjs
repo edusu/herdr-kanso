@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 // Node side of Spend: the QuickJS view parses this in one time-limited step, so all values arrive pre-formatted and raw rows never leave Node.
-import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { collectSnapshot } from "./collector.mjs";
 import { loadStore, snapshotRows } from "./core/store.mjs";
 import { loadLabels, updateLabels } from "./core/labels.mjs";
@@ -11,8 +9,10 @@ import { deriveCosts, loadCatalog, loadOverrides } from "./core/costs.mjs";
 import { demoData } from "./core/demo.mjs";
 import { existsSync } from "node:fs";
 import { tryOrAsync } from "./pure.js";
-import { ExitError, exitWith } from "./core/util.mjs";
+import { ExitError, parseCommand, unknownCommand, entryPoint, runCommand } from "./core/util.mjs";
 import { attachSync } from "./sync-spend.js";
+import { withDetected, withPlans } from "./core/plans.mjs";
+import { detectPlans } from "./core/detect-plans.mjs";
 
 export const PAYLOAD_KIND = "kanso-spend-costs";
 export const PAYLOAD_VERSION = 1;
@@ -27,22 +27,6 @@ function usage() {
     "  presenter.mjs snapshot --store <file> --home <dir> [--options <json>]",
     "  presenter.mjs prepare --store <file> [--home <dir>] [--options <json>]",
   ].join("\n");
-}
-
-function parseFlags(argv, index = 1, options = {}) {
-  if (index >= argv.length) return options;
-  const arg = argv[index];
-  if (arg === "--help" || arg === "-h") return parseFlags(argv, index + 1, { ...options, help: true });
-  const match = /^-{2}(store|home|options|sources)(?:=(.*))?$/.exec(arg);
-  if (!match) throw new Error(`unknown argument ${arg}`);
-  const inline = match[2] !== undefined;
-  const value = inline ? match[2] : argv[index + 1];
-  if (value === undefined) throw new Error(`--${match[1]} needs a value`);
-  return parseFlags(argv, index + (inline ? 1 : 2), { ...options, [match[1]]: value });
-}
-
-function parseArgs(argv) {
-  return { command: argv[0], options: parseFlags(argv) };
 }
 
 function parseFlagJson(raw, flag) {
@@ -75,6 +59,7 @@ function scanState(snapshot, lastScanAt) {
     processed: Number(stats.processed) || 0,
     total: Number(stats.total) || 0,
     errors: Number(stats.errors) || 0,
+    retry: Number(stats.retry) || 0,
     warnings: Array.isArray(snapshot?.warnings) ? snapshot.warnings.length : 0,
   };
 }
@@ -99,11 +84,16 @@ async function costsFor(rows, storePath, home, options, { refresh = false, label
   return deriveCosts(rows, {
     live: live ?? liveSessions(store),
     catalog,
-    overrides: await loadOverrides(storePath),
+    overrides: await plannedOverrides(storePath, home),
     labels: labels ?? await loadLabels(storePath),
     options: options.cost ?? {},
     today: typeof options.today === "string" ? options.today : today(),
   });
+}
+
+async function plannedOverrides(storePath, home) {
+  const overrides = await loadOverrides(storePath);
+  return { ...overrides, plans: withDetected(overrides.plans, await detectPlans(home)) };
 }
 
 async function settingsFor(store, storePath) {
@@ -125,15 +115,15 @@ function payload(command, options, scan, costs, settings) {
 }
 
 async function answer(command, viewOptions, scan, costs, settings, storePath) {
-  const shown = await attachSync(costs, storePath, viewOptions);
+  const shown = withPlans(await attachSync(costs, storePath, viewOptions));
   return { exitCode: 0, stdout: payload(command, viewOptions, scan, shown, settings), stderr: "" };
 }
 
 export async function run(argv, environment = {}) {
-  const { command, options } = parseArgs(argv);
+  const { command, options } = parseCommand(argv, ["store", "home", "options", "sources"]);
   if (options.help || !command) return { exitCode: 0, stdout: "", stderr: `${usage()}\n` };
   if (!["snapshot", "prepare", "configure"].includes(command)) {
-    return { exitCode: 2, stdout: "", stderr: `unknown command ${command}\n${usage()}\n` };
+    return unknownCommand(command, usage);
   }
   if (!options.store) return { exitCode: 2, stdout: "", stderr: "--store is required\n" };
 
@@ -185,26 +175,4 @@ async function configureSources(storePath, home, sources) {
   return collectSnapshot("configure", { store: storePath, home, config: JSON.stringify(config) });
 }
 
-function isEntryPoint() {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return realpathSync(path.resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
-async function main() {
-  try {
-    const result = await run(process.argv.slice(2));
-    if (result.stdout) process.stdout.write(result.stdout);
-    if (result.stderr) process.stderr.write(result.stderr);
-    await exitWith(result.exitCode);
-  } catch (error) {
-    process.stderr.write(`kanso-spend: ${error.message}\n`);
-    await exitWith(error.exitCode ?? 1);
-  }
-}
-
-if (isEntryPoint()) await main();
+if (entryPoint(import.meta.url)) await runCommand(run, "kanso-spend");

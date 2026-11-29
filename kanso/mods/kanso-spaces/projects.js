@@ -9,7 +9,6 @@ import { systemApi } from "./platform-system.js";
 import { exec, home } from "herdr";
 
 export const REGISTRY = "kanso.registry"; // shared: the projects, as the database last said
-export const WORKTREES = "data/kanso/worktrees"; // under the app's folder on this computer; ~/.kanso/worktrees on another machine
 
 export const trimmed = (path) => (String(path ?? "").length > 1 ? paths.normalize(path) : String(path ?? ""));
 export const folderName = (path) => path ? paths.basename(trimmed(path)) || "~" : "~";
@@ -33,15 +32,10 @@ export function shownNames(projects) {
   }));
 }
 
-// The spaces open when projects came in, and the places asleep whole: those are your projects. Home is not one.
-export function startingProjects(spaces, sleepKeys, homeDir) {
-  const fromSpaces = spaces.filter((w) => w.folder && trimmed(w.folder) !== trimmed(homeDir))
+// The spaces open when projects came in are your projects. Home is not one.
+export function startingProjects(spaces, homeDir) {
+  const all = spaces.filter((w) => w.folder && trimmed(w.folder) !== trimmed(homeDir))
     .map((w) => ({ name: folderName(w.folder), folder: trimmed(w.folder), machine: w.machine ?? "" }));
-  const fromSleeps = sleepKeys.map((key) => ({ machine: key.slice(0, key.indexOf(":")), folder: trimmed(key.slice(key.indexOf(":") + 1)) }))
-    // A space at its machine's home was kept under this computer's home folder: home is not a project, on any machine.
-    .filter((p) => p.folder && p.folder !== trimmed(homeDir))
-    .map((p) => ({ ...p, name: folderName(p.folder) }));
-  const all = [...fromSpaces, ...fromSleeps];
   return all.filter((p, i) => all.findIndex((x) => placeKey(x.machine, x.folder) === placeKey(p.machine, p.folder)) === i);
 }
 
@@ -58,16 +52,24 @@ export function parseWorktreeList(out) {
 // Makes a worktree in Kanso's folder (or finds the one that branch already has) and prints its path.
 // $1 the project's folder, $2 the branch, $3 the base folder (empty: ~/.kanso/worktrees, for another machine).
 // { path, made } or { error }.
-export async function addWorktree({ folder, machine = null, branch, base = "" }) {
+export async function addWorktree({ folder, machine = null, branch, base = "", from = "" }) {
   const name = String(branch ?? "").trim();
   if (!name) return { error: "Name the branch." };
   if (name.startsWith("-")) return { error: "A branch name can't start with -." };
   const repositories = await serviceOn(repositoryApi, machine);
-  const r = await repositories.createWorktree(folder, name, base, base ? "" : machine ? await (await serviceOn(systemApi, machine)).userHome() : home()).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+  const r = await repositories.createWorktree(folder, name, base, base ? "" : machine ? await (await serviceOn(systemApi, machine)).userHome() : home(), from).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
   const line = String(r.stdout ?? "").trim().split("\n").at(-1) ?? "";
   const [kind, path] = line.split("\t");
   if (r.code !== 0 || !path) return { error: String(r.stderr ?? "").trim().split("\n").filter(Boolean).at(-1) || "git could not make the worktree." };
   return { path, made: kind === "made" };
+}
+
+export async function defaultBranch(folder, machine = null) {
+  const on = machine ? { on: machine } : {};
+  const remote = await exec("git", ["-C", folder, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], on).catch(() => null);
+  if (remote?.code === 0 && remote.stdout.trim()) return remote.stdout.trim().replace(/^origin\//, "");
+  const here = await exec("git", ["-C", folder, "rev-parse", "--abbrev-ref", "HEAD"], on).catch(() => null);
+  return here?.code === 0 ? here.stdout.trim() : "";
 }
 
 export async function worktreesOf(folder, machine = null) {

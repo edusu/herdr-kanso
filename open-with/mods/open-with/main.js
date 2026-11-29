@@ -4,12 +4,14 @@ import { openApi } from "./platform-open.js";
 // Other mods open it with openOverlay({ mod: "open-with", kind: "popup", props: { folder, machine } }), or props.file (full path) for one file, with props.line and props.col to open it there; a text file is also offered to kanso-panel's preview.
 // link.js opens it the same way for a text file Ctrl/Cmd-clicked in a terminal.
 
-import { View, div, svg, image } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
-import { exec, run, notify, theme, props, closeOverlay, focused, panes, spaces, home, appHome, shared, setShared, layout, window as win } from "herdr";
-import { walkLayout, commitLayout } from "./layout.js";
+import { View } from "gpui-kit";
+import { exec, run, notify, theme, props, closeOverlay, focused, panes, spaces, home, appHome, shared, setShared, window as win } from "herdr";
 import { listKey, moveTo } from "./listkeys.js";
 import { isText } from "./kinds.js";
+import { hasPanel, showPreview } from "./preview-open.js";
+import { aliasText, machineTitle, focusOn } from "./pure.js";
+import { tokens } from "./ui.js";
+import { menuList } from "./ui-menu.js";
 
 const MOD = "open-with";
 const RECENT = `${MOD}.recent`;
@@ -49,16 +51,13 @@ const EDITORS = [
   { id: "vim", name: "Vim", cli: ["vim"], tui: true, icon: "icons/vim.svg" },
 ];
 const BY_ID = Object.fromEntries(EDITORS.map((e) => [e.id, e]));
-const TILES = ["#5b8def", "#22a99a", "#8b7cf6", "#e3814f", "#3fae6a", "#d9649a"];
+// The editors show this many, then scroll.
+const LIST_ROWS = 13;
+// A letter tile's hue, by the editor's place in the catalog.
+const TILE_TONES = ["blue", "teal", "violet", "yellow", "green", "red"];
 
 // One shell pass: prints `app|cli|flatpak <tab> key <tab> path` per hit.
-const PREVIEW = { id: "preview", name: "Preview in the panel", icon: "mods/kanso-chrome/icons/file-text.svg", builtin: true };
-
-function showPreview(file, machine) {
-  if (!walkLayout(layout(), "panel-body")) return false;
-  const child = { id: "preview", type: "block", content: { mod: "kanso-panel", props: { panel: "preview", path: file, on: machine } } };
-  return commitLayout({ panel: child });
-}
+const PREVIEW = { id: "preview", name: "Preview in the panel", icon: "mods/kanso-chrome/icons/file.svg", builtin: true };
 
 function shortPath(folder, machine) {
   const h = home();
@@ -72,9 +71,14 @@ export default class OpenWith extends View {
     this.found = shared(FOUND) ?? null;
     this.at = 0;
     this.icons = {};
-    this.handle = cx.focus_handle();
-    this.handle.focus();
+    this.handle = focusOn(cx);
     this.target = this.resolveTarget();
+    this.detect(cx);
+  }
+
+  detect(cx) {
+    if (this.looking) return;
+    this.looking = true; this.error = null;
     cx.spawn(async (cx) => {
       try {
         this.found = await openApi(this.platform, exec).detectEditors(EDITORS);
@@ -82,10 +86,12 @@ export default class OpenWith extends View {
       } catch (err) {
         this.error = String(err?.message ?? err);
       }
+      this.looking = false;
       cx.notify();
       await this.loadIcons();
       cx.notify();
     });
+    cx.notify();
   }
 
   resolveTarget() {
@@ -110,12 +116,13 @@ export default class OpenWith extends View {
     const rank = (e) => { const i = recent.indexOf(e.id); return i < 0 ? 1000 + EDITORS.indexOf(e) : i; };
     const gui = have.filter((e) => !e.tui).toSorted((a, b) => rank(a) - rank(b));
     const tui = have.filter((e) => e.tui).toSorted((a, b) => rank(a) - rank(b));
-    const own = this.target.file && isText(this.target.file) && walkLayout(layout(), "panel-body") ? [PREVIEW] : [];
+    const own = this.target.file && isText(this.target.file) && hasPanel() ? [PREVIEW] : [];
     return [...own, ...gui, ...tui];
   }
 
   canOpen(e) {
-    if (e.builtin || !this.target.machine) return true;
+    if (e.builtin) return hasPanel();
+    if (!this.target.machine) return true;
     return e.tui || e.family === "vscode" || e.family === "zed";
   }
 
@@ -126,8 +133,8 @@ export default class OpenWith extends View {
   async open(e) {
     if (!e || !this.canOpen(e)) return;
     const { folder, machine, file, line, col } = this.target;
+    if (e.builtin) { if (showPreview(file, machine)) this.close(); return; }
     this.close();
-    if (e.builtin) { showPreview(file, machine); return; }
     const how = this.found[e.id];
     setShared(RECENT, [e.id, ...(shared(RECENT) ?? []).filter((x) => x !== e.id)].slice(0, 12));
     if (e.tui) {
@@ -147,7 +154,7 @@ export default class OpenWith extends View {
   launch(e, how, folder, machine, spot) {
     const cli = how.cli ?? (how.app && e.bin ? paths.join(how.app, e.bin) : null);
     if (machine) {
-      if (!cli) throw new Error(`${e.name} has no command line to open a folder on ${machine}`);
+      if (!cli) throw new Error(`${e.name} has no command line to open a folder on ${machineTitle(machine, "", aliasText(shared("kanso.alias"), machine))}`);
       const args = e.family === "zed" ? [`ssh://${machine}${folder.startsWith("/") ? "" : "/"}${folder}`] : ["--remote", `ssh-remote+${machine}`, ...(spot ? ["--goto", spot] : [folder])];
       return this.spawn(cli, args);
     }
@@ -162,32 +169,18 @@ export default class OpenWith extends View {
     return openApi(this.platform, exec).spawn(cli, args);
   }
 
-  glyph(e, t) {
-    if (e.builtin) return div().size(18).flex_none().rounded(6).bg(t.accent + "33").flex().items_center().justify_center().child(svg(e.icon).size(13).text_color(t.foreground));
-    if (this.icons[e.id]) return image(this.icons[e.id]).size(18).flex_none();
-    if (e.icon) return div().size(18).flex_none().items_center().justify_center().flex().child(svg(e.icon).size(15).text_color(t.foreground));
-    const c = TILES[EDITORS.indexOf(e) % TILES.length];
-    return div().size(18).flex_none().rounded(6).bg(c).flex().items_center().justify_center()
-      .text_size(10.5).font_bold().text_color("#ffffff").child(e.name[0]);
-  }
-
-  row(e, i, sel, t) {
+  // An editor as a Menu item: its app's picture, its own icon, or its letter; one that cannot open a remote folder is dim and says so.
+  item(e, i, sel) {
     const ok = this.canOpen(e);
-    const recent = (shared(RECENT) ?? [])[0] === e.id;
-    const hint = !ok ? "local only" : e.builtin ? "no editor" : e.tui ? "split" : recent ? "last used" : "";
-    return h_flex().id(`ow-${e.id}`).h(32).px(9).gap(10).rounded(6).items_center().flex_none()
-      .text_color(ok ? t.foreground : t.dim)
-      .when(i === sel && ok, (el) => el.bg(t.selected))
-      .when(ok, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
-      .on_click((_ev, cx) => { if (ok) this.open(e); else cx.stop_propagation(); })
-      .child(this.glyph(e, t))
-      .child(div().flex_1().truncate().child(e.name))
-      .child(div().text_size(11).text_color(t.dim).child(hint))
-      .child(div().w(12).text_size(11).text_color(t.dim).child(i < 9 && ok ? String(i + 1) : ""));
+    const picture = this.icons[e.id] ?? null;
+    return {
+      picture, icon: picture ? null : e.icon ?? null, letter: picture || e.icon ? null : e.name[0], tone: TILE_TONES[EDITORS.indexOf(e) % TILE_TONES.length],
+      label: e.name, hint: !ok ? (e.builtin ? "no panel in this layout" : "local only") : i < 9 ? String(i + 1) : null,
+      disabled: !ok, selected: i === sel && ok, onClick: () => this.open(e),
+    };
   }
 
   render() {
-    const t = theme();
     const list = this.list();
     const pickable = list.filter((e) => this.canOpen(e));
     this.at = Math.max(0, Math.min(this.at, pickable.length - 1));
@@ -195,35 +188,26 @@ export default class OpenWith extends View {
     const { folder, machine, file } = this.target;
     const shown = file ?? folder;
     const firstTui = list.findIndex((e) => e.tui);
-
-    const note = !this.found ? div().px(9).py(8).text_color(t.dim).child("Looking for editors…")
-      : this.error && !list.length ? div().px(9).py(8).text_color(t.blocked).child(`Could not look for editors: ${this.error}`)
-      : !list.length ? div().px(9).py(8).text_color(t.dim).child("No code editor found. Install Cursor, VS Code, Zed or another editor and open this again.")
-      : null;
-    const body = [
-      ...(note ? [note] : []),
-      ...list.flatMap((e, i) => [...(i === firstTui ? [div().px(9).pt(8).pb(4).text_size(11).text_color(t.dim).child("In a split")] : []), this.row(e, i, sel, t)]),
-    ];
-
-    return v_flex().id("open-with").track_focus(this.handle).w_full().min_h(0).bg(t.popover).p(6).text_size(12.8)
+    const again = (cx) => this.detect(cx);
+    const none = !list.some((e) => !e.builtin);
+    const state = this.error && none ? [{ failure: { text: "Could not look for editors", source: this.error, fix: "Retry", onClick: again } }]
+      : !this.found || (this.looking && none) ? [{ loading: true }, { loading: true }]
+      : none ? [{ heading: "No code editor found. Install Cursor, VS Code, Zed or another editor." }, { icon: "mods/open-with/icons/refresh-cw.svg", label: "Look again", onClick: again }]
+      : [];
+    const editors = list.flatMap((e, i) => [...(i === firstTui ? [{ heading: "In a split" }] : []), this.item(e, i, sel)]);
+    const title = `Open with · ${machine ? `${machine}: ${shown}` : shortPath(shown, machine)}`;
+    return menuList("open-with", { title, items: [...state, { scroll: editors, rows: LIST_ROWS }] }, tokens(theme())).track_focus(this.handle)
       .on_key_down((ev, cx) => {
         const k = ev.key, { move, gAt } = listKey(ev, this.listG);
         this.listG = gAt;
         if (move === "escape") return this.close();
-        if (move === "enter") return void this.open(pickable[this.at]);
+        if (move === "enter") return void (pickable.length ? this.open(pickable[this.at]) : this.detect(cx));
         if (move && move !== "pending") { if (pickable.length) this.at = moveTo(move, this.at, pickable.length); }
         else if (move === "pending") { /* the first g of gg */ }
         else if (!ev.modifiers.control && !ev.modifiers.platform && !ev.modifiers.alt && /^[1-9]$/.test(k)) return void this.open(list[Number(k) - 1]);
         else return;
         cx.stop_propagation();
         cx.notify();
-      })
-      .child(h_flex().px(9).pt(6).pb(8).gap(10).items_center()
-        .child(v_flex().flex_1().min_w(0).gap(2)
-          .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Open with"))
-          .child(div().text_size(11).text_color(t.dim).truncate().child(machine ? `${machine}: ${shown}` : shortPath(shown, machine))))
-        .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(div().h(1).mx(4).mb(4).bg(t.border))
-      .child(v_flex().id("open-with-list").max_h(420).overflow_y_scrollbar().child(v_flex().flex_none().w_full().children(body)));
+      });
   }
 }

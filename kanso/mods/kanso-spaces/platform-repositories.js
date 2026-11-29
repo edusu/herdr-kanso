@@ -1,9 +1,9 @@
-import { checked } from "./platform-command.js";
+import { checked, GIT_READ } from "./platform-command.js";
 import { paths } from "./platform-paths.js";
 import { fileApi } from "./platform-files.js";
 
 const hash = (text) => [...String(text)].reduce((n, ch) => Math.imul(n ^ ch.charCodeAt(0), 16777619) >>> 0, 2166136261).toString(16);
-const ADD_WORKTREE = String.raw`
+export const ADD_WORKTREE = String.raw`
 cd "$1" 2>/dev/null || { echo "The project's folder is not there." >&2; exit 3; }
 top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "This project is not a git repository." >&2; exit 4; }
 git check-ref-format --branch "$2" >/dev/null 2>&1 || { echo "That is not a branch name git takes." >&2; exit 5; }
@@ -20,6 +20,7 @@ dest="$base/$(basename "$main")-$id/$(printf %s "$2" | tr '/' '-')-$(printf %s "
 if [ -e "$dest" ]; then echo "$dest is already there." >&2; exit 6; fi
 mkdir -p "$(dirname "$dest")" || exit 7
 if git show-ref --verify --quiet "refs/heads/$2"; then git worktree add "$dest" "$2" >&2 || exit 8
+elif [ -n "$4" ]; then git worktree add -b "$2" "$dest" "$4" >&2 || exit 8
 else git worktree add -b "$2" "$dest" >&2 || exit 8; fi
 printf 'made\t%s\n' "$dest"
 `;
@@ -51,32 +52,65 @@ for r in origin/develop develop origin/dev dev; do
   git rev-parse -q --verify "$r^{commit}" >/dev/null 2>&1 && echo "+$r"
 done
 exit 0`;
+const probeOne = `
+probe_one() {
+  cd "$1" 2>/dev/null || { echo gone; return 0; }
+  [ -d .git ] && { echo replaced; return 0; }
+  status=$(git ${GIT_READ.join(" ")} --no-optional-locks status --porcelain=v1 --untracked-files=normal 2>/dev/null) || { echo broken; return 0; }
+  idle=$2
+  shift 2
+  if [ "$idle" -gt 0 ] 2>/dev/null; then
+    gd=$(git rev-parse --absolute-git-dir 2>/dev/null)
+    if [ -n "$(find . -maxdepth 3 \\( -name node_modules -o -name .git \\) -prune -o -mmin -"$idle" -print 2>/dev/null | head -n 1)" ] ||
+       { [ -n "$gd" ] && [ -n "$(find "$gd/HEAD" "$gd/logs/HEAD" -mmin -"$idle" 2>/dev/null | head -n 1)" ]; }; then echo recent; fi
+  fi
+  printf 'only\\t%s\\n' "$(git rev-list --count HEAD --not --branches --tags --remotes 2>/dev/null)"
+  printf 'dirty\\t%s\\n' "$(printf '%s' "$status" | grep -c .)"
+  printf 'last\\t%s\\n' "$(git log -1 --format=%ct 2>/dev/null)"
+  ahead=
+  for b in "$@"; do
+    a=$(git rev-list --count "$b..HEAD" 2>/dev/null) || continue
+    case "$a" in ""|*[!0-9]*) continue ;; esac
+    if [ -z "$ahead" ] || [ "$a" -lt "$ahead" ]; then ahead=$a; fi
+    if [ "$a" = 0 ]; then echo merged; break; fi
+    t=$(git merge-tree --write-tree "$b" HEAD 2>/dev/null) && [ "$t" = "$(git rev-parse "$b^{tree}" 2>/dev/null)" ] && echo merged
+  done
+  printf 'ahead\\t%s\\n' "$ahead"
+}
+`;
 const PROBE = `
-cd "$1" 2>/dev/null || { echo gone; exit 0; }
-[ -d .git ] && { echo replaced; exit 0; }
-# git can't read it (its .git names where the repository used to be): nothing
-# below would be true, so it says so and stops.
-git rev-parse --git-dir >/dev/null 2>&1 || { echo broken; exit 0; }
-status=$(git --no-optional-locks status --porcelain=v1 --untracked-files=normal 2>/dev/null) || { echo broken; exit 0; }
-idle=$2
-shift 2
-if [ "$idle" -gt 0 ] 2>/dev/null; then
-  gd=$(git rev-parse --absolute-git-dir 2>/dev/null)
-  if [ -n "$(find . -maxdepth 3 \\( -name node_modules -o -name .git \\) -prune -o -mmin -"$idle" -print 2>/dev/null | head -n 1)" ] ||
-     { [ -n "$gd" ] && [ -n "$(find "$gd/HEAD" "$gd/logs/HEAD" -mmin -"$idle" 2>/dev/null | head -n 1)" ]; }; then echo recent; fi
-fi
-printf 'only\\t%s\\n' "$(git rev-list --count HEAD --not --branches --tags --remotes 2>/dev/null)"
-printf 'dirty\\t%s\\n' "$(printf '%s' "$status" | grep -c .)"
-printf 'last\\t%s\\n' "$(git log -1 --format=%ct 2>/dev/null)"
-ahead=
-for b in "$@"; do
-  a=$(git rev-list --count "$b..HEAD" 2>/dev/null) || continue
-  if [ -z "$ahead" ] || [ "$a" -lt "$ahead" ]; then ahead=$a; fi
-  if git merge-base --is-ancestor HEAD "$b" 2>/dev/null; then echo merged; continue; fi
-  t=$(git merge-tree --write-tree "$b" HEAD 2>/dev/null) && [ "$t" = "$(git rev-parse "$b^{tree}" 2>/dev/null)" ] && echo merged
-done
-printf 'ahead\\t%s\\n' "$ahead"
+${probeOne}
+probe_one "$1" "$2" "\${@:3}"
 exit 0`;
+const PROBE_ALL = `
+${probeOne}
+idle=$1
+nrefs=$2
+nitems=$3
+shift 3
+refs=()
+i=0
+while [ "$i" -lt "$nrefs" ]; do refs+=("$1"); shift; i=$((i + 1)); done
+paths=()
+i=0
+while [ "$i" -lt "$nitems" ]; do paths+=("$1"); shift; i=$((i + 1)); done
+i=0
+while [ "$i" -lt "$nitems" ]; do
+  end=$((i + 8))
+  if [ "$end" -gt "$nitems" ]; then end=$nitems; fi
+  j=$i
+  while [ "$j" -lt "$end" ]; do
+    (
+      flat=$(printf '%s' "$(probe_one "\${paths[$j]}" "$idle" "\${refs[@]}")" | tr '\\n' '')
+      printf '%s\\n' "#$j $flat"
+    ) &
+    j=$((j + 1))
+  done
+  wait
+  i=$end
+done
+exit 0
+`;
 const FORGET = `
 c=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 3
 [ -d "$2/.git" ] || exit 4
@@ -85,10 +119,23 @@ for d in "$c"/worktrees/*/; do
   if [ "$(head -n 1 "$d/gitdir")" = "$2/.git" ]; then rm -rf -- "$d" && echo forgot; fi
 done
 exit 0`;
+const CHILDREN = String.raw`
+for d in "$1"/*; do
+  [ -e "$d/.git" ] || continue
+  printf '%s\t%s\n' "$d" "$(git -C "$d" remote get-url origin 2>/dev/null)"
+done
+exit 0`;
+const childLines = (text) => String(text ?? "").split(/\r?\n/).flatMap((line) => {
+  const [folder, remote = ""] = line.split("\t");
+  return folder ? [{ folder, remote: remote.trim() }] : [];
+});
 export function repositoryApi(platform, run) {
   const files = fileApi(platform, run);
   const git = (folder, args) => run("git", ["-C", folder, ...args]);
-  const shell = (script, args) => run("bash", ["-c", script, "worktrees", ...args]);
+  const shell = (script, args, timeout) => {
+    const argv = ["-c", script, "worktrees", ...args];
+    return timeout == null ? run("bash", argv) : run("bash", argv, { timeout });
+  };
   const bases = async (folder) => {
     if (platform !== "windows") return shell(BASES, [folder]);
     const origin = (await git(folder, ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])).stdout.trim();
@@ -96,8 +143,8 @@ export function repositoryApi(platform, run) {
     const found = await Promise.all(candidates.map(async (ref) => (await git(folder, ["rev-parse", "-q", "--verify", `${ref}^{commit}`])).code === 0 ? `${/(?:^|\/)(?:develop|dev)$/.test(ref) ? "+" : ""}${ref}` : null));
     return { code: 0, stdout: found.filter(Boolean).join("\n") };
   };
-  const add = async (folder, branch, base, home) => {
-    if (platform !== "windows") return run("sh", ["-c", ADD_WORKTREE, "sh", folder, branch, base]);
+  const add = async (folder, branch, base, home, from = "") => {
+    if (platform !== "windows") return run("sh", ["-c", ADD_WORKTREE, "sh", folder, branch, base, from]);
     if (!await files.test(folder, "directory")) throw new Error("The project's folder is not there.");
     checked(await git(folder, ["rev-parse", "--show-toplevel"]));
     checked(await git(folder, ["check-ref-format", "--branch", branch]));
@@ -110,7 +157,7 @@ export function repositoryApi(platform, run) {
     if (await files.test(destination, "any")) throw new Error(`${destination} is already there.`);
     checked(await files.mkdir(paths.dirname(destination)));
     const hasBranch = (await git(folder, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0;
-    checked(await git(folder, ["worktree", "add", ...(hasBranch ? [] : ["-b", branch]), destination, ...(hasBranch ? [branch] : [])]));
+    checked(await git(folder, ["worktree", "add", ...(hasBranch ? [] : ["-b", branch]), destination, ...(hasBranch ? [branch] : from ? [from] : [])]));
     return { code: 0, stdout: `made\t${destination}` };
   };
   const discover = async (roots) => {
@@ -129,7 +176,7 @@ export function repositoryApi(platform, run) {
     if (platform !== "windows") return shell(PROBE, [folder, String(idle), ...refs]);
     if (!await files.test(folder, "directory")) return { code: 0, stdout: "gone" };
     if (await files.test(paths.join(folder, ".git"), "directory")) return { code: 0, stdout: "replaced" };
-    const status = await git(folder, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"]);
+    const status = await git(folder, [...GIT_READ, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"]);
     if (status.code !== 0) return { code: 0, stdout: "broken" };
     const since = Date.now() - Number(idle) * 60000;
     const gitDir = Number(idle) > 0 ? checked(await git(folder, ["rev-parse", "--absolute-git-dir"])).stdout.trim() : null;
@@ -139,8 +186,8 @@ export function repositoryApi(platform, run) {
     const last = checked(await git(folder, ["log", "-1", "--format=%ct"])).stdout.trim();
     const ancestors = await Promise.all(refs.map(async (ref) => {
       const count = await git(folder, ["rev-list", "--count", `${ref}..HEAD`]);
-      if (count.code !== 0) return null;
-      if ((await git(folder, ["merge-base", "--is-ancestor", "HEAD", ref])).code === 0) return { ahead: Number(count.stdout), merged: true };
+      if (count.code !== 0 || !/^\d+$/.test(count.stdout.trim())) return null;
+      if (count.stdout.trim() === "0") return { ahead: 0, merged: true };
       const tree = await git(folder, ["merge-tree", "--write-tree", ref, "HEAD"]);
       return { ahead: Number(count.stdout), merged: tree.code === 0 && tree.stdout.trim() === (await git(folder, ["rev-parse", `${ref}^{tree}`])).stdout.trim() };
     }));
@@ -178,5 +225,18 @@ export function repositoryApi(platform, run) {
     const refs = checked(await git(folder, ["for-each-ref", "--format=%(objectname)"]));
     return { code: 0, stdout: `${roots.stdout.trim()}\n${origin.code === 0 ? origin.stdout.trim() : ""}\n${hash(refs.stdout)}` };
   };
-  return { createWorktree: add, discover, bases, probe, forget, removeOrphan, fingerprint };
+  const children = async (folder) => {
+    if (platform !== "windows") return childLines(checked(await run("sh", ["-c", CHILDREN, "children", folder])).stdout);
+    const markers = await files.walk([folder], { depth: 2, names: [".git"] });
+    return Promise.all(markers.map(paths.dirname).map(async (repo) => {
+      const origin = await git(repo, ["remote", "get-url", "origin"]);
+      return { folder: repo, remote: origin.code === 0 ? origin.stdout.trim() : "" };
+    }));
+  };
+  const probeAll = async (_repo, items, idle, refs) => {
+    const list = Array.isArray(items) ? items : [];
+    const waves = Math.max(1, Math.ceil(list.length / 8));
+    return shell(PROBE_ALL, [String(idle), String(refs.length), String(list.length), ...refs, ...list.map((item) => item.path)], waves * 30000);
+  };
+  return { createWorktree: add, discover, bases, probe, probeAll, forget, removeOrphan, fingerprint, children };
 }

@@ -9,7 +9,7 @@ import { transcriptApi } from "../kanso/mods/kanso-panel/platform-transcripts.js
 import { processApi } from "../kanso/mods/kanso-panel/platform-processes.js";
 import { portApi } from "../kanso/mods/kanso-panel/platform-ports.js";
 import { repositoryApi } from "../kanso/mods/kanso-panel/platform-repositories.js";
-import { exec, nativePlatform, temporary, load } from "./helpers.mjs";
+import { committedRepo, exec, gitOk, nativePlatform, temporary, load } from "./helpers.mjs";
 
 test("native filesystem services preserve Unicode names, literal quotes and recursion boundaries", async (t) => {
   const root = await temporary(t), files = fileApi(nativePlatform, exec);
@@ -31,8 +31,11 @@ test("native filesystem services preserve Unicode names, literal quotes and recu
   assert.equal(await files.test(moved), false);
 });
 
+// A conversation file in its own folder, and the transcript reader for this computer.
+const conversationFile = async (t) => ({ file: join(await temporary(t), "conversation.jsonl"), api: transcriptApi(nativePlatform, exec) });
+
 test("native transcript slices respect UTF-8 byte offsets, CRLF and unfinished lines", async (t) => {
-  const root = await temporary(t), file = join(root, "conversation.jsonl"), api = transcriptApi(nativePlatform, exec);
+  const { file, api } = await conversationFile(t);
   const first = '{"text":"código"}\r\n', second = '{"text":"next"}\n';
   await writeFile(file, first + second.slice(0, -1));
   const slice = await api.slice(file, 0, 8192, 16000);
@@ -49,7 +52,7 @@ test("native transcript slices respect UTF-8 byte offsets, CRLF and unfinished l
 });
 
 test("native transcript scan rejects stale prefixes and resumes after complete lines", async (t) => {
-  const root = await temporary(t), file = join(root, "conversation.jsonl"), api = transcriptApi(nativePlatform, exec);
+  const { file, api } = await conversationFile(t);
   const scan = (from = 0, mark = "") => api.scan(file, from, mark, "(^|[^A-Za-z0-9@+._~/-])[A-Za-z0-9@+._~/-]*\\.(png)([^A-Za-z0-9]|$)", "png", 2000, 100000);
   await writeFile(file, '{"text":"out/first.png"}\n');
   const first = await scan();
@@ -104,14 +107,30 @@ test("native repository service creates, discovers and probes a worktree without
   assert.match((await api.bases(folder)).stdout, /^main$/m);
 });
 
+test("On macOS and Linux, checking a linked worktree asks Git to disable its filesystem monitor.", { skip: nativePlatform === "windows" }, async (t) => {
+  const { dir, repo } = await committedRepo(t);
+  const worktree = join(dir, "linked");
+  await gitOk()(repo, "worktree", "add", "--detach", worktree);
+  await writeFile(join(worktree, "readme"), "changed\n");
+  const trace = join(dir, "git-trace.jsonl");
+  const run = (command, args) => exec(command, args, { env: { ...process.env, GIT_TRACE2_EVENT: trace } });
+  const result = await repositoryApi(nativePlatform, run).probe(worktree, 0, ["HEAD", "HEAD"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /^dirty\t1$/m);
+  const events = (await readFile(trace, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const status = events.find(({ event, argv }) => event === "start" && argv.includes("status"));
+  const started = events.filter(({ event }) => event === "start");
+  assert.equal(started.filter(({ argv }) => argv.includes("HEAD..HEAD")).length, 1);
+  assert.ok(!started.some(({ argv }) => argv.includes("merge-base") || argv.includes("merge-tree")));
+  assert.match(result.stdout, /^ahead\t0$/m);
+  assert.ok(status, "Git ran status in the worktree");
+  assert.deepEqual(status.argv.slice(1, 3), ["-c", "core.fsmonitor=false"]);
+});
+
 test("a file copied in slices matches its bytes, including an empty file and one slice", async (t) => {
   const { CHUNK, slices } = await load("kanso-panel/remote-file.js", ["CHUNK", "slices"], { appHome: () => "/app" });
   const root = await temporary(t);
-  // macOS calls base64 -D. /usr/bin is that program; a GNU base64 earlier on PATH is not.
-  const run = nativePlatform === "macos"
-    ? (cmd, args, options) => exec(cmd, args, { ...options, env: { ...process.env, PATH: `/usr/bin:/bin:/usr/sbin:/sbin:${process.env.PATH ?? ""}` } })
-    : exec;
-  const files = fileApi(nativePlatform, run);
+  const files = fileApi(nativePlatform, exec);
   const copy = async (name, bytes) => {
     const source = join(root, name), dest = join(root, `${name}.out`);
     await writeFile(source, bytes);
@@ -141,4 +160,72 @@ test("a file copied in slices matches its bytes, including an empty file and one
   await copy("empty.bin", Buffer.alloc(0));
   await copy("one.bin", randomBytes(CHUNK));
   await copy("O'Brien picture.bin", randomBytes(5 * 1024 * 1024));
+});
+
+test("probing many worktrees of one repository starts one shell", async () => {
+  const calls = [];
+  const api = repositoryApi("linux", async (command, args, options) => { calls.push([command, args, options]); return { code: 0, stdout: "#0\ndirty\t0\n" }; });
+  await api.probeAll("/repo", [{ path: "/a" }, { path: "/b" }], 0, ["main"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "bash");
+  assert.equal(calls[0][2].timeout, 30000);
+  assert.deepEqual(calls[0][1].filter((arg) => arg === "/a" || arg === "/b"), ["/a", "/b"]);
+});
+
+const parsedRows = async (text, count) => {
+  const { probeRows } = await load("kanso-panel/worktrees.js", ["probeRows"]);
+  return probeRows(Array.from({ length: count }, (_, index) => ({ path: String(index) })), text);
+};
+
+const seeded = async (t) => {
+  const root = await temporary(t), folder = join(root, "repo"), commit = gitOk();
+  await fileApi(nativePlatform, exec).mkdir(folder);
+  await commit(folder, "init", "-b", "main");
+  await writeFile(join(folder, "one.txt"), "one\n");
+  await commit(folder, "add", "one.txt");
+  await commit(folder, "commit", "-m", "Seed");
+  return { root, folder, api: repositoryApi(nativePlatform, exec) };
+};
+
+const worktreeAt = async (api, folder, root, branch) => (await api.createWorktree(folder, branch, join(root, "trees"), root)).stdout.trim().split("\t")[1];
+
+test("one repository probe reads every worktree again, including a new file", { skip: nativePlatform === "windows" }, async (t) => {
+  const { root, folder, api } = await seeded(t);
+  const first = await worktreeAt(api, folder, root, "feature"), second = await worktreeAt(api, folder, root, "other");
+  let bash = 0;
+  const counted = repositoryApi(nativePlatform, async (command, args) => { if (command === "bash") bash += 1; return exec(command, args); });
+  const opened = await counted.probeAll(folder, [{ path: first }, { path: second }], 0, ["main"]);
+  assert.equal(opened.code, 0, opened.stderr);
+  assert.equal(bash, 1);
+  const openedRows = await parsedRows(opened.stdout, 2);
+  assert.equal(openedRows.missing.length, 0);
+  assert.equal(openedRows.records[0].probe.ahead, 0);
+  const noBase = await counted.probeAll(folder, [{ path: first }, { path: second }], 0, []);
+  const unknown = await parsedRows(noBase.stdout, 2);
+  assert.equal(unknown.missing.length, 0);
+  assert.equal(unknown.records[0].probe.ahead, null);
+  assert.equal(openedRows.records[1].probe.dirty, 0);
+  await writeFile(join(first, "two.txt"), "two\n");
+  const edited = await counted.probeAll(folder, [{ path: first }, { path: second }], 0, ["main"]);
+  assert.equal(bash, 3);
+  const editedRows = await parsedRows(edited.stdout, 2);
+  assert.equal(editedRows.missing.length, 0);
+  assert.equal(editedRows.records.find((row) => row.index === 0).probe.dirty, 1);
+  assert.equal(editedRows.records.find((row) => row.index === 1).probe.dirty, 0);
+});
+
+test("mixed worktree answers stay on their own line across waves", { skip: nativePlatform === "windows" }, async (t) => {
+  const { root, folder, api } = await seeded(t);
+  const paths = [];
+  for (let index = 0; index < 9; index += 1) {
+    const path = await worktreeAt(api, folder, root, `branch-${index}`);
+    paths.push(path);
+    for (let file = 0; file < index + 1; file += 1) await writeFile(join(path, `extra-${file}.txt`), "x\n");
+  }
+  const opened = await api.probeAll(folder, paths.map((path) => ({ path })), 0, ["main"]);
+  assert.equal(opened.code, 0, opened.stderr);
+  const parsed = await parsedRows(opened.stdout, 9);
+  assert.equal(parsed.missing.length, 0);
+  assert.equal(parsed.records.length, 9);
+  parsed.records.forEach((row) => assert.equal(row.probe.dirty, row.index + 1));
 });
